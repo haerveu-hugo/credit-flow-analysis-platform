@@ -4174,6 +4174,33 @@ def extract_text_transactions(text: str, source: str, should_cancel=None) -> lis
     return dedupe_transactions(txns)
 
 
+def assess_recognition_quality(transactions: list[dict], source_mode: str) -> dict:
+    """Expose field completeness for review; this is not represented as an OCR accuracy claim."""
+    total = len(transactions)
+    if not total:
+        return {"grade": "低", "score": 0, "review_required": True, "sample_count": 0, "reason": "未识别到交易明细，不能直接用于统计。"}
+    date_count = sum(bool(re.fullmatch(r"20\d{2}-\d{2}-\d{2}", normalize_text(item.get("date")))) for item in transactions)
+    amount_count = sum(float(item.get("income") or 0) > 0 or float(item.get("expense") or 0) > 0 or float(item.get("other_amount") or 0) > 0 for item in transactions)
+    counterparty_count = sum(normalize_text(item.get("counterparty")) not in {"", "未识别"} for item in transactions)
+    account_count = sum(normalize_text(item.get("account")) not in {"", "未识别账户"} for item in transactions)
+    score = round(date_count / total * 35 + amount_count / total * 30 + counterparty_count / total * 20 + account_count / total * 10 + (0 if "OCR" in source_mode else 5))
+    grade = "高" if score >= 85 else "中" if score >= 60 else "低"
+    notes = [f"日期 {date_count}/{total}，金额 {amount_count}/{total}，交易对象 {counterparty_count}/{total}，账户 {account_count}/{total}"]
+    if "OCR" in source_mode:
+        notes.append("经 OCR 读取，建议优先抽查金额、日期和交易对象。")
+    elif grade != "高":
+        notes.append("关键字段存在缺失，建议抽查原件。")
+    else:
+        notes.append("字段较完整，仍建议复核大额和异常交易。")
+    return {
+        "grade": grade,
+        "score": score,
+        "review_required": grade != "高" or "OCR" in source_mode,
+        "sample_count": min(total, max(3, int(round(total * 0.05)))),
+        "reason": "；".join(notes),
+    }
+
+
 def analyze_file(path: Path, progress=None, passwords: list[str] | None = None, should_cancel=None) -> dict:
     raise_if_cancelled(should_cancel)
     passwords = passwords or [""]
@@ -4362,6 +4389,7 @@ def analyze_file(path: Path, progress=None, passwords: list[str] | None = None, 
         "text_length": text_length,
         "info": info,
         "accounts": accounts,
+        "recognition_quality": assess_recognition_quality(txns, source_mode),
         "transactions": txns,
     }
 
@@ -4701,7 +4729,7 @@ let rawData=null,activeTab='monthly',clickedExcludes=new Set(),currentJobId=null
 const money=v=>Number(v||0).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 const esc=v=>String(v??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 function fileAccountText(file){const accounts=(file.accounts||[]).filter(Boolean);if(accounts.length)return accounts.join('，');const info=file.info||{};return info['账号']||'未识别账户';}
-function fileInfoText(file){const info=file.info||{};const parts=['户名','账号','币种','起止日期','电子流水号'].map(k=>info[k]?`${k}：${info[k]}`:'').filter(Boolean);const account=fileAccountText(file);if(account&&account!=='未识别账户'&&!parts.some(x=>x.includes(account)))parts.unshift(`识别账号：${account}`);return parts.join('　')||'未识别到账户信息';}
+function fileInfoText(file){const info=file.info||{};const parts=['户名','账号','币种','起止日期','电子流水号'].map(k=>info[k]?`${k}：${info[k]}`:'').filter(Boolean);const account=fileAccountText(file),q=file.recognition_quality||{};if(account&&account!=='未识别账户'&&!parts.some(x=>x.includes(account)))parts.unshift(`识别账号：${account}`);if(q.grade)parts.push(`识别质量：${q.grade}（字段完整度 ${q.score||0} 分${q.review_required?'，建议复核':''}）`);return parts.join('　')||'未识别到账户信息';}
 function setProgress(p){progressBar.style.width=`${Math.max(0,Math.min(100,Number(p)||0))}%`;}
 function setRunning(running){submitBtn.disabled=running;stopBtn.style.display=running?'inline-flex':'none';stopBtn.disabled=false;}
 function setDownloadEnabled(enabled){['downloadPdfBtn','downloadExcelBtn'].forEach(id=>{const el=document.getElementById(id);if(el)el.disabled=!enabled;});}
@@ -4884,7 +4912,7 @@ function accountTable(c){
   return totalTable+sections;
 }
 function detailTable(c){const rows=c.txns.slice().sort((a,b)=>(a.date||'').localeCompare(b.date||'')).map(t=>{const off=!isEffective(t);return `<tr><td>${t.date||''}</td><td>${t.account||''}</td><td>${t.counterparty||''}</td><td>${t.summary||''}</td><td>${money(t.income)}</td><td>${money(t.expense)}</td><td>${money(t.other_amount)}</td><td>${t.balance==null?'':money(t.balance)}</td><td>${t.source||''}</td><td>${off?'<span class="pill off">剔除</span>':'<span class="pill">有效</span>'}</td></tr>`}).join('');return `<div class="table-wrap"><table><thead><tr><th>日期</th><th>账户</th><th>交易对象</th><th>摘要/备注</th><th>收入</th><th>支出</th><th>其他</th><th>余额</th><th>来源</th><th>状态</th></tr></thead><tbody>${rows||'<tr><td colspan="10">暂无交易明细</td></tr>'}</tbody></table></div>`}
-function summaryTable(c){const files=(rawData.files||[]).map(f=>`<tr><td>${esc(f.filename)}</td><td>${esc(fileAccountText(f))}</td><td>${esc(fileInfoText(f))}</td><td>${esc(f.source_mode)}</td><td>${f.transaction_count}</td><td>${f.duplicate_transaction_count||0}</td><td>${f.unique_transaction_count??f.transaction_count}</td><td>${f.text_length||0}</td></tr>`).join('');return `<div class="table-wrap"><table><thead><tr><th>项目</th><th>数值</th></tr></thead><tbody><tr><td>有效流水合计</td><td>${money(c.totalIncome)}</td></tr><tr><td>月均有效流水</td><td>${money(c.avg)}</td></tr><tr><td>同账户合并数量</td><td>${c.accountGroups.length} 个账户组</td></tr><tr><td>跨文件重复交易</td><td>${rawData.duplicate_transaction_count||0} 笔</td></tr><tr><td>银行季度结息合计</td><td>${money(c.interestTotal)}，${c.interestCount} 笔</td></tr><tr><td>有效笔数</td><td>${c.effective.length}</td></tr><tr><td>剔除笔数</td><td>${c.excluded.length}</td></tr><tr><td>统计月份数</td><td>${c.monthly.length}</td></tr><tr><td>剔除对象</td><td>${esc(excludeList().join('，')||'无')}</td></tr></tbody></table><table><thead><tr><th>文件</th><th>识别账号</th><th>文件信息</th><th>读取方式</th><th>识别笔数</th><th>跨文件重复</th><th>去重后笔数</th><th>文本长度</th></tr></thead><tbody>${files}</tbody></table></div>`}
+function summaryTable(c){const files=(rawData.files||[]).map(f=>{const q=f.recognition_quality||{};return `<tr><td>${esc(f.filename)}</td><td>${esc(fileAccountText(f))}</td><td>${esc(fileInfoText(f))}</td><td>${esc(f.source_mode)}</td><td>${q.grade||'未评估'}${q.grade?`（${q.score||0}分）`:''}</td><td>${f.transaction_count}</td><td>${f.duplicate_transaction_count||0}</td><td>${f.unique_transaction_count??f.transaction_count}</td><td>${f.text_length||0}</td></tr>`}).join('');return `<div class="table-wrap"><table><thead><tr><th>项目</th><th>数值</th></tr></thead><tbody><tr><td>有效流水合计</td><td>${money(c.totalIncome)}</td></tr><tr><td>月均有效流水</td><td>${money(c.avg)}</td></tr><tr><td>同账户合并数量</td><td>${c.accountGroups.length} 个账户组</td></tr><tr><td>跨文件重复交易</td><td>${rawData.duplicate_transaction_count||0} 笔</td></tr><tr><td>银行季度结息合计</td><td>${money(c.interestTotal)}，${c.interestCount} 笔</td></tr><tr><td>有效笔数</td><td>${c.effective.length}</td></tr><tr><td>剔除笔数</td><td>${c.excluded.length}</td></tr><tr><td>统计月份数</td><td>${c.monthly.length}</td></tr><tr><td>剔除对象</td><td>${esc(excludeList().join('，')||'无')}</td></tr></tbody></table><table><thead><tr><th>文件</th><th>识别账号</th><th>文件信息</th><th>读取方式</th><th>识别质量</th><th>识别笔数</th><th>跨文件重复</th><th>去重后笔数</th><th>文本长度</th></tr></thead><tbody>${files}</tbody></table></div>`}
 function exportPayload(){
   if(!rawData)throw new Error('请先完成统计后再下载。');
   const c=calc();
@@ -4919,7 +4947,7 @@ function exportPayload(){
   blocks.push({title:'账户文件明细',headers:['账户','文件','月份数','有效笔数','有效收入流水','有效支出流水','净流水','银行季度结息','结息笔数'],rows:(c.accountFiles||[]).map(x=>[x.account,x.file,x.monthCount,x.count,x.income,x.expense,x.income-x.expense,x.interest,x.interestCount])});
   blocks.push({title:'账户月度明细',headers:['账户','月份','有效笔数','有效收入流水','有效支出流水','净流水','银行季度结息','结息笔数'],rows:c.accountMonthly.map(x=>[x.account,x.month,x.count,x.income,x.expense,x.income-x.expense,x.interest,x.interestCount])});
   blocks.push({title:'交易明细',headers:['日期','账户','交易对象','摘要/备注','收入','支出','其他','余额','来源','状态','类别'],rows:c.txns.slice().sort((a,b)=>(a.date||'').localeCompare(b.date||'')).map(t=>[t.date||'',t.account||'',t.counterparty||'',t.summary||'',Number(t.income||0),Number(t.expense||0),Number(t.other_amount||0),t.balance==null?'':Number(t.balance||0),t.source||'',isEffective(t)?'有效':'剔除',t.category||''])});
-  blocks.push({title:'文件信息',headers:['文件','识别账号','账户信息','读取方式','识别笔数','跨文件重复','去重后笔数','文本长度'],rows:(rawData.files||[]).map(f=>[f.filename,fileAccountText(f),fileInfoText(f),f.source_mode,f.transaction_count,f.duplicate_transaction_count||0,f.unique_transaction_count??f.transaction_count,f.text_length||0])});
+  blocks.push({title:'文件信息',headers:['文件','识别账号','账户信息','读取方式','识别质量','字段完整度评分','建议复核','识别笔数','跨文件重复','去重后笔数','文本长度'],rows:(rawData.files||[]).map(f=>{const q=f.recognition_quality||{};return[f.filename,fileAccountText(f),fileInfoText(f),f.source_mode,q.grade||'未评估',q.score??'',q.review_required?'是':'否',f.transaction_count,f.duplicate_transaction_count||0,f.unique_transaction_count??f.transaction_count,f.text_length||0]}));
   return{title:'流水统计报告',generated_at:new Date().toLocaleString('zh-CN',{hour12:false}),filters_text:filters,blocks};
 }
 function filenameFromDisposition(header,fallback){if(!header)return fallback;const m=header.match(/filename\*=UTF-8''([^;]+)/i);if(m){try{return decodeURIComponent(m[1])}catch(_){return fallback}}const n=header.match(/filename="?([^";]+)"?/i);return n?n[1]:fallback;}

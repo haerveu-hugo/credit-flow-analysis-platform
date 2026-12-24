@@ -23,6 +23,7 @@ UPLOADS = ROOT / "tmp" / "comprehensive_uploads"
 sys.path.insert(0, str(ROOT / "work"))
 
 import credit_local_server as credit
+import financial_local_server as financial
 import flow_local_server as flow
 
 
@@ -34,6 +35,9 @@ SUPPORTED_EXTS = FLOW_EXTS | IMAGE_EXTS | {".pdf"}
 CREDIT_NAME_RE = re.compile(r"征信|信用报告|信用信息报告|人行报告")
 FLOW_NAME_RE = re.compile(r"流水|交易明细|历史明细|账户明细|微信支付|支付宝|对账单|银行明细")
 OTHER_NAME_RE = re.compile(r"模板|资产负债|利润表|损益表|财务报表|科目余额|纳税申报|营业执照|合同|申请表")
+FINANCIAL_NAME_RE = re.compile(r"资产负债|利润表|损益表|现金流量表|财务报表|科目余额|纳税申报|财务数据")
+CREDIT_CONTENT_RE = re.compile(r"征信中心|个人信用报告|企业信用报告|信用报告（本?版）?|信用信息报告")
+FLOW_CONTENT_RE = re.compile(r"交易明细|账户明细|交易流水|历史明细|交易查询|对账单|借方|贷方|收支明细|交易日期")
 
 
 def set_job(job_id: str, **updates) -> None:
@@ -57,6 +61,51 @@ def money(value) -> str:
         return "0.00"
 
 
+def number(value, default: float = 0.0) -> float:
+    """Convert common Chinese amount input to a float without treating invalid text as money."""
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        return float(value)
+    text = normalize_text(value).replace(",", "").replace("，", "").replace("¥", "").replace("￥", "")
+    if not text or text in {"-", "--", "—", "/"}:
+        return default
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_underwriting_profile(value) -> dict:
+    """Keep user-entered underwriting context explicit and safe for use in a local report."""
+    raw = value if isinstance(value, dict) else {}
+    borrower_type = normalize_text(raw.get("borrower_type"))
+    if borrower_type not in {"enterprise", "personal"}:
+        borrower_type = "enterprise"
+    return {
+        "borrower_type": borrower_type,
+        "subject_name": normalize_text(raw.get("subject_name")),
+        "industry": normalize_text(raw.get("industry")),
+        "business_scope": normalize_text(raw.get("business_scope")),
+        "business_description": normalize_text(raw.get("business_description")),
+        "target_loan_amount": max(0.0, number(raw.get("target_loan_amount"))),
+        "target_loan_term": max(0, min(360, int(number(raw.get("target_loan_term"), 12) or 0))),
+        "existing_monthly_payment": max(0.0, number(raw.get("existing_monthly_payment"))),
+    }
+
+
+def quick_classify_pdf_content(path: Path) -> str:
+    """Use the first two PDF pages only when its name is ambiguous; never force OCR here."""
+    try:
+        text, _ = flow.extract_pdf_quick_text(path, passwords=[""], max_pages=2)
+    except Exception:
+        return ""
+    compact = normalize_text(text)
+    if CREDIT_CONTENT_RE.search(compact):
+        return "credit"
+    if FLOW_CONTENT_RE.search(compact):
+        return "flow"
+    return ""
+
+
 def safe_filename(value: str) -> str:
     text = re.sub(r'[\\/:*?"<>|\s]+', "_", normalize_text(value) or "客户综合分析报告").strip("_")
     return text[:80] or "客户综合分析报告"
@@ -69,6 +118,8 @@ def classify_file(path: Path, original_name: str) -> tuple[str, str]:
         return "other", "不支持的文件类型"
     if re.search(r"综合分析报告|征信评估报告|流水统计报告", name):
         return "other", "疑似已生成的报告文件"
+    if FINANCIAL_NAME_RE.search(name) and not FLOW_NAME_RE.search(name):
+        return "financial", "文件名识别为财务报表/纳税资料"
     if OTHER_NAME_RE.search(name) and not FLOW_NAME_RE.search(name):
         return "other", "识别为辅助资料，不纳入本次自动统计"
     if suffix in FLOW_EXTS:
@@ -78,7 +129,12 @@ def classify_file(path: Path, original_name: str) -> tuple[str, str]:
     if FLOW_NAME_RE.search(name):
         return "flow", "文件名识别为流水"
     if suffix == ".pdf":
-        return "other", "文件名未包含征信或流水标识，未读取内容"
+        content_category = quick_classify_pdf_content(path)
+        if content_category == "credit":
+            return "credit", "文件名不明确，已由 PDF 首页内容识别为征信"
+        if content_category == "flow":
+            return "flow", "文件名不明确，已由 PDF 首页内容识别为流水"
+        return "other", "文件名和 PDF 首页内容均未确认是征信或流水，已跳过"
     if suffix in IMAGE_EXTS:
         return "other", "图片文件名未注明征信或流水，未读取内容"
     return "other", "无法分类"
@@ -183,6 +239,192 @@ def top_counterparties(transactions: list[dict], limit: int = 20) -> list[dict]:
     return sorted(rows, key=lambda item: item["income"], reverse=True)[:limit]
 
 
+def flow_recognition_quality(file_item: dict, transactions: list[dict]) -> dict:
+    """A transparent quality signal. It is deliberately not presented as an OCR accuracy rate."""
+    total = len(transactions)
+    source_mode = normalize_text(file_item.get("source_mode"))
+    if not total:
+        return {
+            "grade": "低", "score": 0, "review_required": True,
+            "sample_count": 0,
+            "reason": "未提取到交易明细，不能用于自动统计。",
+        }
+    date_count = sum(bool(re.match(r"^20\d{2}-\d{2}-\d{2}$", normalize_text(item.get("date")))) for item in transactions)
+    amount_count = sum(number(item.get("income")) > 0 or number(item.get("expense")) > 0 or number(item.get("other_amount")) > 0 for item in transactions)
+    counterparty_count = sum(normalize_text(item.get("counterparty")) not in {"", "未识别"} for item in transactions)
+    account_count = sum(normalize_text(item.get("account")) not in {"", "未识别账户"} for item in transactions)
+    date_rate = date_count / total
+    amount_rate = amount_count / total
+    counterparty_rate = counterparty_count / total
+    account_rate = account_count / total
+    score = round(date_rate * 35 + amount_rate * 30 + counterparty_rate * 20 + account_rate * 10 + (0 if "OCR" in source_mode else 5))
+    grade = "高" if score >= 85 else "中" if score >= 60 else "低"
+    reasons = [
+        f"交易 {total} 笔；日期完整 {date_count}/{total}，金额完整 {amount_count}/{total}",
+        f"交易对象完整 {counterparty_count}/{total}，账户完整 {account_count}/{total}",
+    ]
+    if "OCR" in source_mode:
+        reasons.append("本文件经 OCR 识别，建议优先抽查金额、日期和交易对象。")
+    elif score < 85:
+        reasons.append("虽非 OCR 文件，但存在关键字段缺失，建议抽查原件。")
+    else:
+        reasons.append("结构字段较完整，仍建议对大额和异常交易抽查原件。")
+    return {
+        "grade": grade,
+        "score": score,
+        "review_required": grade != "高" or "OCR" in source_mode,
+        "sample_count": min(total, max(3, int(round(total * 0.05)))),
+        "reason": "；".join(reasons),
+    }
+
+
+def credit_recognition_quality(item: dict) -> dict:
+    summary = credit.result_summary(item)
+    source_mode = normalize_text(summary.get("source_mode") or item.get("source_mode"))
+    fields = [summary.get("name"), summary.get("type"), summary.get("report_date")]
+    filled = sum(bool(normalize_text(value)) for value in fields)
+    score = filled * 25 + (15 if summary.get("loan_count") is not None else 0) + (10 if "OCR" not in source_mode else 0)
+    grade = "高" if score >= 90 else "中" if score >= 60 else "低"
+    reasons = [f"主体、报告类型、报告日期已识别 {filled}/3 项。"]
+    if "OCR" in source_mode:
+        reasons.append("来源为 OCR，负债、信用卡和逾期字段应与原件逐项抽查。")
+    elif filled < 3:
+        reasons.append("关键封面字段不完整，应核对原件。")
+    else:
+        reasons.append("基础字段齐全，仍建议复核负债余额、授信额度和逾期记录。")
+    return {"grade": grade, "score": score, "review_required": grade != "高" or "OCR" in source_mode, "reason": "；".join(reasons)}
+
+
+def extract_financial_snapshot(financial_result: dict | None) -> dict:
+    """Pull only auditable, labelled values from the financial module's export block."""
+    snapshot = {"period": "未识别", "revenue": None, "net_profit": None, "risk": "资料不足", "recognized": 0, "period_count": 0}
+    if not financial_result:
+        return snapshot
+    snapshot.update({
+        "risk": financial_result.get("risk") or snapshot["risk"],
+        "recognized": int((financial_result.get("metrics") or {}).get("recognized") or 0),
+        "period_count": int((financial_result.get("metrics") or {}).get("period_count") or 0),
+        "period": financial_result.get("latest_period") or snapshot["period"],
+    })
+    for block in financial_result.get("export_blocks") or []:
+        if block.get("title") != "多期间财务趋势":
+            continue
+        rows = block.get("rows") or []
+        if rows:
+            row = rows[-1]
+            snapshot["period"] = row[0] or snapshot["period"]
+            snapshot["revenue"] = number(row[2], None)
+            snapshot["net_profit"] = number(row[4], None)
+        break
+    return snapshot
+
+
+def build_underwriting_assessment(
+    profile: dict,
+    credit_count: int,
+    flow_file_count: int,
+    financial_file_count: int,
+    monthly: list[dict],
+    counterparties: list[dict],
+    valid_income: float,
+    valid_expense: float,
+    loan_balance: float,
+    card_used: float,
+    guarantee_balance: float,
+    overdue_total: float,
+    high_risk_count: int,
+    flow_quality_rows: list[dict],
+    financial_snapshot: dict,
+) -> dict:
+    active_months = sum(1 for item in monthly if item.get("count"))
+    avg_income = valid_income / active_months if active_months else 0
+    avg_expense = valid_expense / active_months if active_months else 0
+    nets = [float(item.get("income") or 0) - float(item.get("expense") or 0) for item in monthly if item.get("count")]
+    avg_net = sum(nets) / len(nets) if nets else 0
+    if avg_income and len(monthly) >= 2:
+        variance = sum((float(item.get("income") or 0) - avg_income) ** 2 for item in monthly) / len(monthly)
+        income_cv = (variance ** 0.5) / avg_income
+    else:
+        income_cv = None
+    top_share = (float(counterparties[0].get("income") or 0) / valid_income) if counterparties and valid_income else None
+    low_quality = [item for item in flow_quality_rows if item.get("quality", {}).get("grade") == "低"]
+    review_quality = [item for item in flow_quality_rows if item.get("quality", {}).get("review_required")]
+
+    target = number(profile.get("target_loan_amount"))
+    term = int(profile.get("target_loan_term") or 0)
+    existing_payment = number(profile.get("existing_monthly_payment"))
+    simplified_monthly_principal = target / term if target and term else None
+    conservative_cash_for_debt = max(0.0, avg_net * 0.5 - existing_payment)
+    coverage = (conservative_cash_for_debt / simplified_monthly_principal) if simplified_monthly_principal else None
+
+    materials = []
+    if not profile.get("business_scope") and not profile.get("business_description"):
+        materials.append("补充营业执照经营范围及实际经营模式（产品、上下游、账期、结算方式、淡旺季）。")
+    if credit_count == 0:
+        materials.append("补充实际控制人、核心关联人及企业的最新版征信。")
+    if flow_file_count == 0:
+        materials.append("补充覆盖近 6–12 个月的主要结算账户流水。")
+    if financial_file_count == 0:
+        materials.append("补充近两年及近期资产负债表、利润表、现金流量表或纳税资料，用于核验报表收入与回款。")
+    if low_quality:
+        materials.append("对识别质量偏低的流水补充原始电子版或导出 Excel，并人工逐笔抽查。")
+    if overdue_total or high_risk_count:
+        materials.append("补充逾期/高风险征信账户的结清证明、还款说明及当前负债清单。")
+    if guarantee_balance:
+        materials.append("补充对外担保、共同借款及实际代偿责任说明。")
+    if not materials:
+        materials.append("建议补充主要客户/供应商合同、订单或发票，与流水大额交易进行交叉验证。")
+
+    findings = []
+    if overdue_total or high_risk_count:
+        findings.append("征信存在逾期或高风险提示，应先完成负债真实性和还款状态核验。")
+    if credit_count == 0 or flow_file_count == 0:
+        findings.append("征信或流水资料缺失，暂不具备形成完整授信判断的基础。")
+    if low_quality:
+        findings.append(f"{len(low_quality)} 份流水识别质量偏低，不能直接作为授信测算依据。")
+    elif review_quality:
+        findings.append(f"{len(review_quality)} 份流水建议按抽样数量回看原件后再纳入判断。")
+    if active_months and active_months < 3:
+        findings.append("有效流水月份不足 3 个月，难以判断经营稳定性。")
+    if income_cv is not None and income_cv > 0.8:
+        findings.append(f"月度收入波动较大（波动系数 {income_cv:.0%}），需结合行业淡旺季、订单和回款周期解释。")
+    if top_share is not None and top_share > 0.5:
+        findings.append(f"第一大交易对象收入占比 {top_share:.0%}，需核实客户集中度和可持续性。")
+    if financial_file_count and financial_snapshot.get("recognized", 0) < 4:
+        findings.append("财务报表识别到的核心科目较少，建议优先上传原始 Excel 或完整三表。")
+    if coverage is not None and coverage < 1:
+        findings.append("按保守净现金流的简化压力测算，拟融资月度本金覆盖不足，需谨慎核定期限和额度。")
+    if not findings:
+        findings.append("当前未触发重大自动预警；仍须核验资金用途、交易真实性、负债和关联交易。")
+
+    if credit_count == 0 or flow_file_count == 0 or low_quality:
+        decision = "补充资料后预审"
+    elif overdue_total or high_risk_count:
+        decision = "需人工复核后预审"
+    elif coverage is not None and coverage < 1:
+        decision = "偿债压力偏高，建议谨慎预审"
+    else:
+        decision = "可进入人工预审"
+    return {
+        "decision": decision,
+        "active_months": active_months,
+        "avg_income": round(avg_income, 2),
+        "avg_expense": round(avg_expense, 2),
+        "avg_net": round(avg_net, 2),
+        "income_cv": income_cv,
+        "top_share": top_share,
+        "identified_debt": round(loan_balance + card_used, 2),
+        "guarantee_balance": round(guarantee_balance, 2),
+        "target_loan_amount": target,
+        "target_loan_term": term,
+        "simplified_monthly_principal": round(simplified_monthly_principal, 2) if simplified_monthly_principal is not None else None,
+        "conservative_cash_for_debt": round(conservative_cash_for_debt, 2),
+        "coverage": round(coverage, 2) if coverage is not None else None,
+        "findings": findings,
+        "materials": materials,
+    }
+
+
 def table_block(title: str, headers: list[str], rows: list[list]) -> dict:
     return {"title": title, "headers": headers, "rows": rows or [["无数据"] + [""] * (len(headers) - 1)]}
 
@@ -193,7 +435,10 @@ def build_comprehensive_result(
     credit_results: list[dict],
     flow_response: dict,
     errors: list[dict],
+    profile: dict | None = None,
+    financial_result: dict | None = None,
 ) -> dict:
+    profile = normalize_underwriting_profile(profile)
     credit_summaries = [credit.result_summary(item) for item in credit_results]
     transactions = list(flow_response.get("transactions") or [])
     monthly = flow_monthly(transactions)
@@ -214,6 +459,26 @@ def build_comprehensive_result(
     coverage_ratio = round(valid_income / loan_balance, 2) if loan_balance else None
     credit_count = len(credit_results)
     flow_file_count = len(flow_response.get("files") or [])
+    financial_file_count = sum(1 for item in file_records if item.get("category") == "financial")
+    financial_snapshot = extract_financial_snapshot(financial_result)
+    flow_files = list(flow_response.get("files") or [])
+    flow_transactions_by_file: dict[str, list[dict]] = defaultdict(list)
+    for transaction in transactions:
+        flow_transactions_by_file[source_filename(transaction.get("source") or "")].append(transaction)
+    flow_quality_rows = []
+    for file_item in flow_files:
+        filename = normalize_text(file_item.get("filename"))
+        quality = file_item.get("recognition_quality") or flow_recognition_quality(file_item, flow_transactions_by_file.get(filename, []))
+        flow_quality_rows.append({"filename": filename, "source_mode": file_item.get("source_mode") or "", "quality": quality})
+    credit_quality_rows = [
+        {"filename": item.get("filename") or "", "name": credit.result_summary(item).get("name") or "", "quality": credit_recognition_quality(item)}
+        for item in credit_results
+    ]
+    underwriting = build_underwriting_assessment(
+        profile, credit_count, flow_file_count, financial_file_count, monthly, counterparties,
+        valid_income, valid_expense, loan_balance, card_used, guarantee_balance, overdue_total,
+        high_risk_count, flow_quality_rows, financial_snapshot,
+    )
     incomplete = credit_count == 0 or flow_file_count == 0
     if high_risk_count or overdue_total > 0:
         risk = "需重点复核"
@@ -233,6 +498,14 @@ def build_comprehensive_result(
         warnings.append(f"跨文件自动去除 {flow_response['duplicate_transaction_count']} 笔重复流水。")
     if incomplete:
         warnings.append("征信或流水资料缺失，当前综合判断仅供阶段性参考。")
+    if financial_file_count == 0:
+        warnings.append("未发现财务报表资料，暂不能完成报表收入、利润与流水回款的交叉验证。")
+    elif financial_snapshot.get("recognized", 0) < 4:
+        warnings.append("已发现财务资料，但核心财务科目识别不足，建议改传原始 Excel 或完整三表。")
+    if flow_quality_rows:
+        low_quality_count = sum(item["quality"].get("grade") == "低" for item in flow_quality_rows)
+        if low_quality_count:
+            warnings.append(f"{low_quality_count} 份流水识别质量偏低，已在报告中列出人工复核建议。")
     if not warnings:
         warnings.append("未触发高风险规则，仍应结合原始征信、流水用途及客户经营情况人工复核。")
 
@@ -267,6 +540,13 @@ def build_comprehensive_result(
             flow_file.get("unique_transaction_count") if flow_file.get("unique_transaction_count") is not None else flow_file.get("transaction_count") or 0,
             item.get("status") or "",
         ])
+    financial_template_rows = []
+    for item in [record for record in file_records if record.get("category") == "financial"]:
+        financial_template_rows.append([
+            item.get("relative_path") or item.get("name"),
+            item.get("status") or "",
+            "已纳入财报识别与财务-流水一致性参考" if item.get("status") == "分析完成" else item.get("reason") or "",
+        ])
     other_template_rows = [
         [item.get("relative_path") or item.get("name"), item.get("reason"), item.get("status")]
         for item in file_records
@@ -281,13 +561,59 @@ def build_comprehensive_result(
     account_rows = [[item["account"], item["file_count"], item["month_count"], item["count"], item["income"], item["expense"]] for item in accounts]
     monthly_rows = [[item["month"], item["count"], item["income"], item["expense"], round(item["income"] - item["expense"], 2)] for item in monthly]
     counterparty_rows = [[item["name"], item["count"], round(item["income"], 2), round(item["expense"], 2)] for item in counterparties]
+    profile_rows = [
+        ["主体类型", "企业" if profile["borrower_type"] == "enterprise" else "个人经营"],
+        ["客户/企业", profile["subject_name"] or folder_name or "未填写"],
+        ["所属行业", profile["industry"] or "未填写"],
+        ["经营范围", profile["business_scope"] or "未填写"],
+        ["实际经营情况", profile["business_description"] or "未填写"],
+        ["拟申请金额", profile["target_loan_amount"] or "未填写"],
+        ["拟申请期限（月）", profile["target_loan_term"] or "未填写"],
+        ["已知月度还款", profile["existing_monthly_payment"] or "未填写"],
+    ]
+    underwriting_rows = [
+        ["预审建议", underwriting["decision"]],
+        ["有效经营月份", underwriting["active_months"]],
+        ["月均收入", underwriting["avg_income"]],
+        ["月均支出", underwriting["avg_expense"]],
+        ["月均净流入", underwriting["avg_net"]],
+        ["已识别债务（贷款+信用卡已用）", underwriting["identified_debt"]],
+        ["担保/表外余额", underwriting["guarantee_balance"]],
+        ["月度收入波动", f"{underwriting['income_cv']:.0%}" if underwriting["income_cv"] is not None else "资料不足"],
+        ["第一大交易对象收入占比", f"{underwriting['top_share']:.0%}" if underwriting["top_share"] is not None else "资料不足"],
+        ["拟融资简化月本金", underwriting["simplified_monthly_principal"] if underwriting["simplified_monthly_principal"] is not None else "未填写拟融资金额/期限"],
+        ["保守可用于偿债现金流", underwriting["conservative_cash_for_debt"]],
+        ["简化覆盖倍数", f"{underwriting['coverage']:.2f} 倍" if underwriting["coverage"] is not None else "未测算"],
+        ["重要说明", "本项为本机保守压力测算，非银行核准额度或审批结论。"],
+    ]
+    financial_rows = [
+        ["财务报表文件", financial_file_count],
+        ["最新财务期间", financial_snapshot["period"]],
+        ["财务分析关注程度", financial_snapshot["risk"]],
+        ["已识别核心科目", financial_snapshot["recognized"]],
+        ["有效比较期间", financial_snapshot["period_count"]],
+        ["最新期间营业收入", financial_snapshot["revenue"] if financial_snapshot["revenue"] is not None else "资料不足"],
+        ["最新期间净利润", financial_snapshot["net_profit"] if financial_snapshot["net_profit"] is not None else "资料不足"],
+        ["流水年化收入（按月均×12）", round(underwriting["avg_income"] * 12, 2) if underwriting["active_months"] else "资料不足"],
+        ["口径提示", "财报期间、含税口径、收付实现与流水口径可能不同，差异必须结合原件、税票和合同核验。"],
+    ]
+    recognition_rows = []
+    for item in credit_quality_rows:
+        quality = item["quality"]
+        recognition_rows.append([item["filename"] or item["name"], "征信", quality["grade"], quality["score"], "是" if quality["review_required"] else "否", quality["reason"]])
+    for item in flow_quality_rows:
+        quality = item["quality"]
+        recognition_rows.append([item["filename"], "流水", quality["grade"], quality["score"], "是" if quality["review_required"] else "否", f"建议抽查 {quality.get('sample_count', 0)} 笔；{quality['reason']}"])
 
     blocks = [
+        table_block("客户尽调设定", ["项目", "内容"], profile_rows),
         table_block("综合结论", ["项目", "数值"], [
             ["客户文件夹", folder_name or "未命名文件夹"],
             ["综合判断", risk],
+            ["预审建议", underwriting["decision"]],
             ["征信文件", credit_count],
             ["流水文件", flow_file_count],
+            ["财务文件", financial_file_count],
             ["流水唯一交易", len(transactions)],
             ["跨文件重复交易", flow_response.get("duplicate_transaction_count") or 0],
             ["贷款余额", loan_balance],
@@ -297,8 +623,13 @@ def build_comprehensive_result(
             ["月均有效收入", avg_income],
             ["收入流水/贷款余额（参考）", coverage_ratio if coverage_ratio is not None else "不适用"],
         ]),
+        table_block("授信尽调与融资承载力测算", ["项目", "结果"], underwriting_rows),
+        table_block("资料缺口与补充建议", ["序号", "建议"], [[idx, text] for idx, text in enumerate(underwriting["materials"], start=1)]),
+        table_block("财务报表与流水交叉参考", ["项目", "结果"], financial_rows),
+        table_block("识别质量与人工复核", ["文件", "类型", "质量", "完整度评分", "建议复核", "复核依据"], recognition_rows),
         table_block("征信资料模板", ["文件", "客户/企业", "类型", "报告日期", "风险", "状态"], credit_template_rows),
         table_block("流水资料模板", ["文件", "识别账户", "读取方式", "识别笔数", "去重后笔数", "状态"], flow_template_rows),
+        table_block("财务资料模板", ["文件", "状态", "说明"], financial_template_rows),
         table_block("其他/跳过文件", ["文件", "判断依据", "状态"], other_template_rows),
         table_block("文件自动分类", ["文件", "分类", "判断依据", "状态"], classification_rows),
         table_block("征信汇总", ["客户/企业", "类型", "报告日期", "风险", "未结清笔数", "个人贷款余额", "信用卡已用", "企业借贷余额", "个人担保", "企业表外/担保", "逾期总额"], credit_rows),
@@ -340,11 +671,21 @@ def build_comprehensive_result(
         f"<tr><td>{td(row[0])}</td><td>{td(row[1])}</td><td>{td(row[2])}</td><td>{row[3]}</td><td>{row[4]}</td><td>{td(row[5])}</td></tr>"
         for row in flow_template_rows
     ) or '<tr><td colspan="6">未识别到流水资料</td></tr>'
+    financial_template_html = "".join(
+        f"<tr><td>{td(row[0])}</td><td>{td(row[1])}</td><td>{td(row[2])}</td></tr>"
+        for row in financial_template_rows
+    ) or '<tr><td colspan="3">未识别到财务资料</td></tr>'
     other_template_html = "".join(
         f"<tr><td>{td(row[0])}</td><td>{td(row[1])}</td><td>{td(row[2])}</td></tr>"
         for row in other_template_rows
     ) or '<tr><td colspan="3">暂无其他/跳过文件</td></tr>'
     warning_html = "".join(f"<li>{td(item)}</li>" for item in warnings)
+    assessment_html = "".join(f"<li>{td(item)}</li>" for item in underwriting["findings"])
+    material_html = "".join(f"<li>{td(item)}</li>" for item in underwriting["materials"])
+    quality_html = "".join(
+        f"<tr><td>{td(row[0])}</td><td>{td(row[1])}</td><td><span class='pill'>{td(row[2])}</span></td><td>{td(row[3])}</td><td>{td(row[4])}</td><td>{td(row[5])}</td></tr>"
+        for row in recognition_rows
+    ) or '<tr><td colspan="6">未形成可评估的识别质量记录</td></tr>'
     detail_html = "".join(
         f'<section class="credit-detail"><h3>征信明细：{td(credit.result_summary(item).get("name") or f"第{idx}份")}</h3>{item.get("report_html") or ""}</section>'
         for idx, item in enumerate(credit_results, start=1)
@@ -352,20 +693,30 @@ def build_comprehensive_result(
     report_html = f"""
     <article class="report-body">
       <div class="report-title"><div><h2>{td(folder_name or '客户')}综合分析报告</h2><p>生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}；综合判断：<strong>{td(risk)}</strong></p></div><span class="pill">{td(risk)}</span></div>
-      <h3>一、综合指标</h3>
+      <h3>一、客户尽调设定</h3>
+      <table><tbody>{''.join(f'<tr><th>{td(row[0])}</th><td>{td(row[1])}</td></tr>' for row in profile_rows)}</tbody></table>
+      <h3>二、综合指标</h3>
       <table><thead><tr><th>贷款余额</th><th>信用卡已用</th><th>担保/表外余额</th><th>有效收入流水</th><th>月均有效收入</th><th>流水月份</th></tr></thead><tbody><tr><td>{money(loan_balance)}</td><td>{money(card_used)}</td><td>{money(guarantee_balance)}</td><td>{money(valid_income)}</td><td>{money(avg_income)}</td><td>{month_count}</td></tr></tbody></table>
-      <h3>二、风险提示与复核建议</h3><ul>{warning_html}</ul>
-      <h3>三、资料分类模板</h3>
+      <h3>三、授信尽调意见：{td(underwriting['decision'])}</h3>
+      <table><thead><tr><th>有效经营月份</th><th>月均收入</th><th>月均净流入</th><th>已识别债务</th><th>拟融资简化月本金</th><th>保守覆盖</th></tr></thead><tbody><tr><td>{underwriting['active_months']}</td><td>{money(underwriting['avg_income'])}</td><td>{money(underwriting['avg_net'])}</td><td>{money(underwriting['identified_debt'])}</td><td>{money(underwriting['simplified_monthly_principal']) if underwriting['simplified_monthly_principal'] is not None else '未测算'}</td><td>{f"{underwriting['coverage']:.2f} 倍" if underwriting['coverage'] is not None else '未测算'}</td></tr></tbody></table>
+      <ul>{assessment_html}</ul>
+      <h3>四、资料缺口与补充建议</h3><ul>{material_html}</ul>
+      <h3>五、财务报表与流水交叉参考</h3>
+      <table><tbody>{''.join(f'<tr><th>{td(row[0])}</th><td>{td(row[1]) if not isinstance(row[1], (int, float, Decimal)) else money(row[1])}</td></tr>' for row in financial_rows)}</tbody></table>
+      <h3>六、识别质量与人工复核</h3><div class="table-wrap"><table><thead><tr><th>文件</th><th>类型</th><th>质量</th><th>完整度评分</th><th>建议复核</th><th>复核依据</th></tr></thead><tbody>{quality_html}</tbody></table></div>
+      <h3>七、风险提示与复核建议</h3><ul>{warning_html}</ul>
+      <h3>八、资料分类模板</h3>
       <div class="class-grid">
         <section class="class-card"><h4>征信资料模板</h4><p class="note">用于查看个人/企业征信文件是否识别成功，以及报告主体、日期和风险等级。</p><div class="table-wrap"><table><thead><tr><th>文件</th><th>客户/企业</th><th>类型</th><th>报告日期</th><th>风险</th><th>状态</th></tr></thead><tbody>{credit_template_html}</tbody></table></div></section>
         <section class="class-card"><h4>流水资料模板</h4><p class="note">用于查看银行流水、微信/支付宝明细、Excel 流水等是否进入流水统计。</p><div class="table-wrap"><table><thead><tr><th>文件</th><th>识别账户</th><th>读取方式</th><th>识别笔数</th><th>去重后笔数</th><th>状态</th></tr></thead><tbody>{flow_template_html}</tbody></table></div></section>
       </div>
+      <section class="class-card"><h4>财务资料模板</h4><p class="note">财务报表会用于经营指标分析，并与流水回款进行口径交叉参考。</p><div class="table-wrap"><table><thead><tr><th>文件</th><th>状态</th><th>说明</th></tr></thead><tbody>{financial_template_html}</tbody></table></div></section>
       <details class="other-files"><summary>其他/跳过文件</summary><table><thead><tr><th>文件</th><th>判断依据</th><th>状态</th></tr></thead><tbody>{other_template_html}</tbody></table></details>
-      <h3>四、文件自动分类明细</h3><table><thead><tr><th>文件</th><th>分类</th><th>判断依据</th><th>状态</th></tr></thead><tbody>{file_html}</tbody></table>
-      <h3>五、征信汇总</h3><table><thead><tr><th>客户/企业</th><th>类型</th><th>报告日期</th><th>风险</th><th>未结清笔数</th><th>个人贷款</th><th>信用卡已用</th><th>企业借贷</th><th>担保/表外</th><th>逾期总额</th></tr></thead><tbody>{credit_html}</tbody></table>
-      <h3>六、流水账户汇总</h3><table><thead><tr><th>账户</th><th>文件数</th><th>月份数</th><th>有效笔数</th><th>有效收入</th><th>有效支出</th></tr></thead><tbody>{account_html}</tbody></table>
-      <h3>七、流水月度汇总</h3><table><thead><tr><th>月份</th><th>有效笔数</th><th>有效收入</th><th>有效支出</th><th>净流水</th></tr></thead><tbody>{month_html}</tbody></table>
-      <p class="note">本报告由本机自动识别生成。自动分类、OCR 字段、关键金额、交易性质和综合判断均建议结合原件及人工尽调复核。</p>
+      <h3>九、文件自动分类明细</h3><table><thead><tr><th>文件</th><th>分类</th><th>判断依据</th><th>状态</th></tr></thead><tbody>{file_html}</tbody></table>
+      <h3>十、征信汇总</h3><table><thead><tr><th>客户/企业</th><th>类型</th><th>报告日期</th><th>风险</th><th>未结清笔数</th><th>个人贷款</th><th>信用卡已用</th><th>企业借贷</th><th>担保/表外</th><th>逾期总额</th></tr></thead><tbody>{credit_html}</tbody></table>
+      <h3>十一、流水账户汇总</h3><table><thead><tr><th>账户</th><th>文件数</th><th>月份数</th><th>有效笔数</th><th>有效收入</th><th>有效支出</th></tr></thead><tbody>{account_html}</tbody></table>
+      <h3>十二、流水月度汇总</h3><table><thead><tr><th>月份</th><th>有效笔数</th><th>有效收入</th><th>有效支出</th><th>净流水</th></tr></thead><tbody>{month_html}</tbody></table>
+      <p class="note">本报告由本机自动识别生成。识别质量评分只反映已提取字段完整度，不能替代原件核验；综合意见及压力测算不等同于银行最终审批结论。</p>
       {detail_html}
     </article>
     """
@@ -384,27 +735,33 @@ def build_comprehensive_result(
             "avg_income": avg_income,
             "month_count": month_count,
             "credit_count": credit_count,
-            "flow_file_count": flow_file_count,
+        "flow_file_count": flow_file_count,
+            "financial_file_count": financial_file_count,
             "transaction_count": len(transactions),
             "duplicate_count": flow_response.get("duplicate_transaction_count") or 0,
         },
         "files": file_records,
         "errors": errors,
+        "underwriting": underwriting,
+        "profile": profile,
+        "recognition_quality": {"credits": credit_quality_rows, "flows": flow_quality_rows},
     }
 
 
-def run_comprehensive_job(job_id: str, manifest: list[dict], folder_name: str, passwords: list[str]) -> None:
+def run_comprehensive_job(job_id: str, manifest: list[dict], folder_name: str, passwords: list[str], profile: dict | None = None) -> None:
     try:
         credit_results = []
         flow_results = []
         flow_transactions = []
+        financial_files = []
+        financial_errors = []
         errors = []
         total = len(manifest) or 1
         for idx, item in enumerate(manifest, start=1):
             path = Path(item["path"])
             category, reason = classify_file(path, item["name"])
             item["category"] = category
-            item["category_label"] = {"credit": "征信", "flow": "流水", "other": "其他/跳过"}[category]
+            item["category_label"] = {"credit": "征信", "flow": "流水", "financial": "财务报表", "other": "其他/跳过"}[category]
             item["reason"] = reason
             if category == "other":
                 item["status"] = "已跳过"
@@ -420,18 +777,36 @@ def run_comprehensive_job(job_id: str, manifest: list[dict], folder_name: str, p
                     result = credit.analyze_file(analysis_path, progress=progress)
                     result["filename"] = item["name"]
                     credit_results.append(result)
-                else:
+                elif category == "flow":
                     result = flow.analyze_file(path, progress=progress, passwords=passwords)
                     rewrite_flow_sources(result, path.name, item["name"])
                     flow_results.append({key: value for key, value in result.items() if key != "transactions"})
                     flow_transactions.extend(result.get("transactions") or [])
+                else:
+                    result = financial.analyze_file(path, passwords)
+                    result["filename"] = item["name"]
+                    financial_files.append(result)
                 item["status"] = "分析完成"
             except Exception as exc:
                 item["status"] = "分析失败"
                 errors.append({"file": item["relative_path"], "error": str(exc)})
+                if category == "financial":
+                    financial_errors.append({"file": item["name"], "error": str(exc)})
 
         flow_response = flow.build_flow_response(flow_results, flow_transactions)
-        result = build_comprehensive_result(folder_name, manifest, credit_results, flow_response, errors)
+        normalized_profile = normalize_underwriting_profile(profile)
+        financial_result = financial.build_result(
+            normalized_profile.get("subject_name") or folder_name,
+            normalized_profile.get("business_scope") or normalized_profile.get("industry"),
+            normalized_profile.get("business_description"),
+            "auto",
+            financial_files,
+            financial_errors,
+        ) if financial_files or financial_errors else None
+        result = build_comprehensive_result(
+            folder_name, manifest, credit_results, flow_response, errors,
+            profile=normalized_profile, financial_result=financial_result,
+        )
         set_job(job_id, status="done", percent=100, message="综合分析完成", result=result)
     except Exception as exc:
         set_job(job_id, status="error", percent=100, message=str(exc), error=str(exc), trace=traceback.format_exc())
@@ -580,10 +955,10 @@ def build_export(result: dict, fmt: str) -> tuple[bytes, str, str]:
 
 INDEX = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>征信与流水综合分析</title><style>
-:root{--ink:#edf7ff;--muted:#a9bad2;--line:rgba(255,255,255,.16);--panel:rgba(255,255,255,.10);--nav:transparent;--blue:#70e7ff;--green:#58efb3;--red:#ff6b8a;--shadow:0 24px 70px rgba(0,0,0,.20)}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at 18% 10%,rgba(112,231,255,.34),transparent 30%),radial-gradient(circle at 82% 16%,rgba(189,124,255,.30),transparent 32%),linear-gradient(135deg,#0b1328,#15244a 58%,#080d1c);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;line-height:1.5}body:before{content:"";position:fixed;inset:0;pointer-events:none;background:linear-gradient(rgba(255,255,255,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.028) 1px,transparent 1px);background-size:42px 42px;mask-image:radial-gradient(circle at 50% 20%,#000,transparent 75%)}.shell{position:relative;display:grid;grid-template-columns:360px minmax(0,1fr);min-height:100vh}.side{background:linear-gradient(180deg,rgba(255,255,255,.13),rgba(255,255,255,.055));border-right:1px solid rgba(255,255,255,.18);box-shadow:24px 0 70px rgba(0,0,0,.18);backdrop-filter:blur(22px);color:#fff;padding:22px}.main{padding:22px;min-width:0;background:transparent}.brand h1{font-size:22px;margin:0 0 6px;letter-spacing:.03em}.brand p{font-size:13px;color:#bcd0e8;margin:0 0 16px}.box{border:1px solid rgba(255,255,255,.18);background:linear-gradient(145deg,rgba(255,255,255,.12),rgba(255,255,255,.055));border-radius:20px;padding:14px;margin-bottom:14px;box-shadow:0 24px 70px rgba(0,0,0,.20);backdrop-filter:blur(20px)}.template-mini h3{font-size:15px;margin:0 0 10px}.template-mini ul{margin:8px 0 0 18px;padding:0;color:#dce6f1;font-size:13px}.template-mini li{margin:5px 0}.drop{border:1px dashed rgba(112,231,255,.36);border-radius:18px;padding:18px;text-align:center;color:#dce6f1;background:rgba(255,255,255,.055)}.drop strong{display:block;color:#fff}.native-file,textarea,input{width:100%;margin-top:10px}textarea,input{border:1px solid rgba(255,255,255,.18);background:rgba(8,15,34,.46);color:#edf7ff;border-radius:14px;padding:9px}textarea{min-height:72px}.file-name,.status{font-size:13px;color:#dce6f1;margin-top:10px;white-space:pre-wrap;word-break:break-all}.btn-row{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}button{border:1px solid rgba(255,255,255,.14);border-radius:13px;padding:10px 14px;cursor:pointer;background:rgba(255,255,255,.13);color:#edf7ff}button.primary{background:linear-gradient(135deg,#70e7ff,#7a8cff);color:#06111f;box-shadow:0 12px 30px rgba(112,231,255,.25);font-weight:700}button.ghost{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.20);color:#dcecff}button:disabled{opacity:.55}.progress{height:10px;background:rgba(255,255,255,.13);border-radius:999px;overflow:hidden;margin-top:10px}.progress span{display:block;height:100%;width:0;background:linear-gradient(90deg,#70e7ff,#bd7cff)}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}.metric,.panel,.class-card,.other-files{background:linear-gradient(145deg,rgba(255,255,255,.12),rgba(255,255,255,.055));border:1px solid rgba(255,255,255,.18);border-radius:20px;box-shadow:0 24px 70px rgba(0,0,0,.20);backdrop-filter:blur(20px)}.metric{padding:14px}.metric span{display:block;color:#a9bad2;font-size:13px}.metric strong{display:block;font-size:24px;margin-top:8px;color:#f1fbff;text-shadow:0 0 22px rgba(112,231,255,.25)}.metric small{color:#a9bad2}.panel{padding:16px;margin-bottom:16px;overflow:hidden}.toolbar{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:12px}.toolbar h2{font-size:18px;margin:0;color:#f3f9ff}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{background:rgba(255,255,255,.10);color:#cff6ff;border:1px solid rgba(112,231,255,.18)}.empty{color:#a9bad2;background:rgba(255,255,255,.055);border:1px dashed rgba(255,255,255,.16);padding:28px;text-align:center;border-radius:18px}table{border-collapse:collapse;width:100%;min-width:820px;margin:10px 0 18px;color:#eaf4ff}th,td{border:1px solid rgba(255,255,255,.13);padding:8px;text-align:left;font-size:14px;vertical-align:top}th{background:rgba(255,255,255,.10);color:#cde1f6}.table-wrap{overflow:auto}.report-body h2{font-size:22px;margin:0;color:#f3f9ff}.report-body h3{font-size:16px;margin:22px 0 8px;color:#f3f9ff}.report-body h4{font-size:15px;margin:0 0 4px;color:#f3f9ff}.report-title{display:flex;justify-content:space-between;gap:12px}.pill{display:inline-flex;height:fit-content;border-radius:999px;padding:4px 10px;background:rgba(112,231,255,.12);color:#bdf6ff;border:1px solid rgba(112,231,255,.22)}.note{font-size:13px;color:#a9bad2}.class-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:10px 0 12px}.class-card{padding:12px;overflow:hidden}.class-card table{min-width:680px;margin-bottom:4px}.other-files{border-style:dashed;padding:10px 12px;margin-bottom:14px}.other-files summary{cursor:pointer;color:#d9efff;font-weight:600}.credit-detail{border-top:2px solid rgba(255,255,255,.16);margin-top:28px;padding-top:16px}.credit-detail .report-title{display:none}.debug{white-space:pre-wrap;font-size:12px;color:#a9bad2;max-height:140px;overflow:auto}@media(max-width:980px){.shell{grid-template-columns:1fr}.metrics{grid-template-columns:1fr 1fr}.class-grid{grid-template-columns:1fr}}@media(max-width:620px){.metrics{grid-template-columns:1fr}.main,.side{padding:14px}}@media print{body{background:#fff;color:#172033}.side,.actions,.debug{display:none}.shell{display:block}.main{padding:0}.panel,.metric,.class-card{box-shadow:none;background:#fff;color:#172033;border:0}table{color:#172033}th,td{border-color:#cfd7e3}th{background:#f3f6f9;color:#405065}}
+:root{--ink:#edf7ff;--muted:#a9bad2;--line:rgba(255,255,255,.16);--panel:rgba(255,255,255,.10);--nav:transparent;--blue:#70e7ff;--green:#58efb3;--red:#ff6b8a;--shadow:0 24px 70px rgba(0,0,0,.20)}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at 18% 10%,rgba(112,231,255,.34),transparent 30%),radial-gradient(circle at 82% 16%,rgba(189,124,255,.30),transparent 32%),linear-gradient(135deg,#0b1328,#15244a 58%,#080d1c);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;line-height:1.5}body:before{content:"";position:fixed;inset:0;pointer-events:none;background:linear-gradient(rgba(255,255,255,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.028) 1px,transparent 1px);background-size:42px 42px;mask-image:radial-gradient(circle at 50% 20%,#000,transparent 75%)}.shell{position:relative;display:grid;grid-template-columns:360px minmax(0,1fr);min-height:100vh}.side{background:linear-gradient(180deg,rgba(255,255,255,.13),rgba(255,255,255,.055));border-right:1px solid rgba(255,255,255,.18);box-shadow:24px 0 70px rgba(0,0,0,.18);backdrop-filter:blur(22px);color:#fff;padding:22px}.main{padding:22px;min-width:0;background:transparent}.brand h1{font-size:22px;margin:0 0 6px;letter-spacing:.03em}.brand p{font-size:13px;color:#bcd0e8;margin:0 0 16px}.box{border:1px solid rgba(255,255,255,.18);background:linear-gradient(145deg,rgba(255,255,255,.12),rgba(255,255,255,.055));border-radius:20px;padding:14px;margin-bottom:14px;box-shadow:0 24px 70px rgba(0,0,0,.20);backdrop-filter:blur(20px)}.template-mini h3{font-size:15px;margin:0 0 10px}.template-mini ul{margin:8px 0 0 18px;padding:0;color:#dce6f1;font-size:13px}.template-mini li{margin:5px 0}.drop{border:1px dashed rgba(112,231,255,.36);border-radius:18px;padding:18px;text-align:center;color:#dce6f1;background:rgba(255,255,255,.055)}.drop strong{display:block;color:#fff}.native-file,textarea,input,select{width:100%;margin-top:10px}textarea,input,select{border:1px solid rgba(255,255,255,.18);background:rgba(8,15,34,.46);color:#edf7ff;border-radius:14px;padding:9px}textarea{min-height:72px}select option{background:#101a34}.underwriting{margin-top:12px;padding:11px;border:1px solid rgba(112,231,255,.22);background:rgba(112,231,255,.05);border-radius:14px}.underwriting summary{cursor:pointer;font-weight:700;color:#dff9ff}.underwriting label{display:block;margin-top:9px;color:#cfe2f3;font-size:12px}.file-name,.status{font-size:13px;color:#dce6f1;margin-top:10px;white-space:pre-wrap;word-break:break-all}.btn-row{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}button{border:1px solid rgba(255,255,255,.14);border-radius:13px;padding:10px 14px;cursor:pointer;background:rgba(255,255,255,.13);color:#edf7ff}button.primary{background:linear-gradient(135deg,#70e7ff,#7a8cff);color:#06111f;box-shadow:0 12px 30px rgba(112,231,255,.25);font-weight:700}button.ghost{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.20);color:#dcecff}button:disabled{opacity:.55}.progress{height:10px;background:rgba(255,255,255,.13);border-radius:999px;overflow:hidden;margin-top:10px}.progress span{display:block;height:100%;width:0;background:linear-gradient(90deg,#70e7ff,#bd7cff)}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}.metric,.panel,.class-card,.other-files{background:linear-gradient(145deg,rgba(255,255,255,.12),rgba(255,255,255,.055));border:1px solid rgba(255,255,255,.18);border-radius:20px;box-shadow:0 24px 70px rgba(0,0,0,.20);backdrop-filter:blur(20px)}.metric{padding:14px}.metric span{display:block;color:#a9bad2;font-size:13px}.metric strong{display:block;font-size:24px;margin-top:8px;color:#f1fbff;text-shadow:0 0 22px rgba(112,231,255,.25)}.metric small{color:#a9bad2}.panel{padding:16px;margin-bottom:16px;overflow:hidden}.toolbar{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:12px}.toolbar h2{font-size:18px;margin:0;color:#f3f9ff}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{background:rgba(255,255,255,.10);color:#cff6ff;border:1px solid rgba(112,231,255,.18)}.empty{color:#a9bad2;background:rgba(255,255,255,.055);border:1px dashed rgba(255,255,255,.16);padding:28px;text-align:center;border-radius:18px}table{border-collapse:collapse;width:100%;min-width:820px;margin:10px 0 18px;color:#eaf4ff}th,td{border:1px solid rgba(255,255,255,.13);padding:8px;text-align:left;font-size:14px;vertical-align:top}th{background:rgba(255,255,255,.10);color:#cde1f6}.table-wrap{overflow:auto}.report-body h2{font-size:22px;margin:0;color:#f3f9ff}.report-body h3{font-size:16px;margin:22px 0 8px;color:#f3f9ff}.report-body h4{font-size:15px;margin:0 0 4px;color:#f3f9ff}.report-title{display:flex;justify-content:space-between;gap:12px}.pill{display:inline-flex;height:fit-content;border-radius:999px;padding:4px 10px;background:rgba(112,231,255,.12);color:#bdf6ff;border:1px solid rgba(112,231,255,.22)}.note{font-size:13px;color:#a9bad2}.class-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:10px 0 12px}.class-card{padding:12px;overflow:hidden}.class-card table{min-width:680px;margin-bottom:4px}.other-files{border-style:dashed;padding:10px 12px;margin-bottom:14px}.other-files summary{cursor:pointer;color:#d9efff;font-weight:600}.credit-detail{border-top:2px solid rgba(255,255,255,.16);margin-top:28px;padding-top:16px}.credit-detail .report-title{display:none}.debug{white-space:pre-wrap;font-size:12px;color:#a9bad2;max-height:140px;overflow:auto}@media(max-width:980px){.shell{grid-template-columns:1fr}.metrics{grid-template-columns:1fr 1fr}.class-grid{grid-template-columns:1fr}}@media(max-width:620px){.metrics{grid-template-columns:1fr}.main,.side{padding:14px}}@media print{body{background:#fff;color:#172033}.side,.actions,.debug{display:none}.shell{display:block}.main{padding:0}.panel,.metric,.class-card{box-shadow:none;background:#fff;color:#172033;border:0}table{color:#172033}th,td{border-color:#cfd7e3}th{background:#f3f6f9;color:#405065}}
 </style></head><body><div class="shell"><aside class="side"><div class="brand"><h1>客户综合分析</h1><p>选择一个同时包含征信和流水的客户文件夹，系统将在本机自动分类、分析并生成综合报告。</p></div>
-<section class="box"><form id="form"><div class="drop" id="drop"><strong>选择客户文件夹</strong><small>支持征信 PDF/图片与流水 PDF/Excel/图片</small></div><input id="folder" class="native-file" type="file" webkitdirectory directory multiple required><div id="fileName" class="file-name">尚未选择文件夹</div><label><small>文件密码（如有，每行一个）</small><textarea id="passwords" placeholder="可填写 PDF 或流水文件密码"></textarea></label><div class="btn-row"><button id="submitBtn" class="primary">自动分类并综合分析</button><button id="resetBtn" class="ghost" type="button">清空</button></div></form><div class="progress"><span id="progressBar"></span></div><div id="status" class="status">请选择客户文件夹。</div></section><section class="box template-mini"><h3>分类查看模板</h3><ul><li><strong>征信资料：</strong>文件名含“征信、信用报告、人行报告”等，会进入征信汇总。</li><li><strong>流水资料：</strong>PDF/Excel/图片流水、交易明细、历史明细、微信/支付宝明细，会进入流水统计。</li><li><strong>其他资料：</strong>营业执照、合同、财报等默认跳过，不影响本次综合分析。</li></ul></section><p class="note" style="color:#c7d1df">无法可靠分类的文件会列为“其他/跳过”，不会影响其余文件。综合结论仅作辅助，关键数据仍需结合原件复核。</p></aside>
-<main class="main"><section class="metrics"><div class="metric"><span>综合判断</span><strong id="mRisk">-</strong><small>等待分析</small></div><div class="metric"><span>贷款余额</span><strong id="mLoan">-</strong><small>征信口径</small></div><div class="metric"><span>有效收入流水</span><strong id="mIncome">-</strong><small>自动剔除常见非经营项</small></div><div class="metric"><span>月均有效收入</span><strong id="mAvg">-</strong><small>按有效月份</small></div></section>
+<section class="box"><form id="form"><div class="drop" id="drop"><strong>选择客户文件夹</strong><small>支持征信、流水及财务报表 PDF/Excel/图片</small></div><input id="folder" class="native-file" type="file" webkitdirectory directory multiple required><div id="fileName" class="file-name">尚未选择文件夹</div><label><small>文件密码（如有，每行一个）</small><textarea id="passwords" placeholder="可填写 PDF 或流水文件密码"></textarea></label><details class="underwriting" open><summary>尽调设定（建议填写，结果更贴近实际经营）</summary><label>主体类型<select id="borrowerType"><option value="enterprise">企业</option><option value="personal">个人经营</option></select></label><label>客户/企业名称<input id="subjectName" placeholder="如：XX科技有限公司 / 张三"></label><label>所属行业<input id="industry" placeholder="如：门窗制造、贸易、餐饮、工程"></label><label>营业执照经营范围<textarea id="businessScope" placeholder="粘贴经营范围，可用于行业判断"></textarea></label><label>实际经营描述<textarea id="businessDescription" placeholder="主营产品、上下游、结算方式、账期、淡旺季、资金用途等"></textarea></label><label>拟申请金额（元）<input id="targetLoanAmount" type="number" min="0" step="1000" placeholder="可不填"></label><label>拟申请期限（月）<input id="targetLoanTerm" type="number" min="1" max="360" value="12"></label><label>已知月度还款（元）<input id="existingMonthlyPayment" type="number" min="0" step="100" placeholder="不含本次拟融资，可不填"></label></details><div class="btn-row"><button id="submitBtn" class="primary">自动分类并综合分析</button><button id="resetBtn" class="ghost" type="button">清空</button></div></form><div class="progress"><span id="progressBar"></span></div><div id="status" class="status">请选择客户文件夹。</div></section><section class="box template-mini"><h3>分类查看模板</h3><ul><li><strong>征信资料：</strong>文件名含“征信、信用报告、人行报告”等，或 PDF 首页内容明确为征信，会进入征信汇总。</li><li><strong>流水资料：</strong>PDF/Excel/图片流水、交易明细、历史明细、微信/支付宝明细，会进入流水统计。</li><li><strong>财务资料：</strong>资产负债表、利润表、现金流量表、科目余额表等会进入财务分析，并与流水交叉参考。</li><li><strong>其他资料：</strong>营业执照、合同、申请表等默认跳过，不影响本次综合分析。</li></ul></section><p class="note" style="color:#c7d1df">识别质量低或经 OCR 读取的文件会列出抽查建议；综合意见只用于贷前筛查和人工复核，不代表银行最终审批。</p></aside>
+<main class="main"><section class="metrics"><div class="metric"><span>预审建议</span><strong id="mRisk">-</strong><small>需结合原件人工复核</small></div><div class="metric"><span>贷款余额</span><strong id="mLoan">-</strong><small>征信口径</small></div><div class="metric"><span>有效收入流水</span><strong id="mIncome">-</strong><small>自动剔除常见非经营项</small></div><div class="metric"><span>月均有效收入</span><strong id="mAvg">-</strong><small>按有效月份</small></div></section>
 <section class="panel"><div class="toolbar"><h2>综合报告</h2><div class="actions"><button id="pdfBtn" disabled>下载PDF</button><button id="wordBtn" disabled>下载Word</button><button id="excelBtn" disabled>下载Excel</button><button id="printBtn">打印</button></div></div><div id="result"><div class="empty">选择客户文件夹后，这里会显示征信、流水与综合风险提示。</div></div></section><section class="panel"><h2>处理诊断</h2><div id="debug" class="debug">等待分析。</div></section></main></div>
 <script>
 const folder=document.getElementById('folder'),fileName=document.getElementById('fileName'),statusEl=document.getElementById('status'),progressBar=document.getElementById('progressBar'),result=document.getElementById('result'),debug=document.getElementById('debug'),submitBtn=document.getElementById('submitBtn');let currentJobId=null,lastData=null;
@@ -593,8 +968,8 @@ function updateFiles(){const files=[...folder.files];fileName.textContent=files.
 function setProgress(v){progressBar.style.width=`${Math.max(0,Math.min(100,Number(v)||0))}%`}
 function setDownloads(on){['pdfBtn','wordBtn','excelBtn'].forEach(id=>document.getElementById(id).disabled=!on)}
 folder.addEventListener('change',updateFiles);
-document.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const files=[...folder.files];if(!files.length){statusEl.textContent='请先选择客户文件夹。';return}const fd=new FormData();for(const file of files)fd.append('file',file,file.webkitRelativePath||file.name);fd.append('folder_name',rootName());fd.append('passwords',document.getElementById('passwords').value||'');submitBtn.disabled=true;setDownloads(false);setProgress(0);result.innerHTML='<div class="empty">正在自动分类并分析，请稍候。</div>';try{const start=await fetch('/analyze/start',{method:'POST',body:fd});const started=await start.json();if(!start.ok)throw new Error(started.error||'提交失败');currentJobId=started.job_id;while(true){const res=await fetch(`/progress?job_id=${encodeURIComponent(currentJobId)}`);const job=await res.json();if(!res.ok)throw new Error(job.error||'读取进度失败');setProgress(job.percent||0);statusEl.textContent=`${job.percent||0}%  ${job.message||'处理中'}`;if(job.status==='done'){lastData=job.result;setDownloads(true);setProgress(100);render(job.result);statusEl.textContent='综合分析完成。';break}if(job.status==='error')throw new Error(job.error||job.message||'分析失败');await new Promise(r=>setTimeout(r,1000))}}catch(err){statusEl.textContent=err.message;debug.textContent=err.stack||String(err)}finally{submitBtn.disabled=false}});
-function render(data){const m=data.metrics||{};document.getElementById('mRisk').textContent=data.risk||'-';document.getElementById('mLoan').textContent=money(m.loan_balance);document.getElementById('mIncome').textContent=money(m.valid_income);document.getElementById('mAvg').textContent=money(m.avg_income);result.innerHTML=data.report_html;debug.textContent=`征信文件：${m.credit_count||0}\n流水文件：${m.flow_file_count||0}\n唯一流水：${m.transaction_count||0} 笔\n跨文件重复：${m.duplicate_count||0} 笔\n处理异常：${(data.errors||[]).length} 个`}
+document.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const files=[...folder.files];if(!files.length){statusEl.textContent='请先选择客户文件夹。';return}const fd=new FormData();for(const file of files)fd.append('file',file,file.webkitRelativePath||file.name);fd.append('folder_name',rootName());fd.append('passwords',document.getElementById('passwords').value||'');fd.append('underwriting_profile',JSON.stringify({borrower_type:document.getElementById('borrowerType').value,subject_name:document.getElementById('subjectName').value,industry:document.getElementById('industry').value,business_scope:document.getElementById('businessScope').value,business_description:document.getElementById('businessDescription').value,target_loan_amount:document.getElementById('targetLoanAmount').value,target_loan_term:document.getElementById('targetLoanTerm').value,existing_monthly_payment:document.getElementById('existingMonthlyPayment').value}));submitBtn.disabled=true;setDownloads(false);setProgress(0);result.innerHTML='<div class="empty">正在自动分类、校验识别质量并生成客户尽调报告，请稍候。</div>';try{const start=await fetch('/analyze/start',{method:'POST',body:fd});const started=await start.json();if(!start.ok)throw new Error(started.error||'提交失败');currentJobId=started.job_id;while(true){const res=await fetch(`/progress?job_id=${encodeURIComponent(currentJobId)}`);const job=await res.json();if(!res.ok)throw new Error(job.error||'读取进度失败');setProgress(job.percent||0);statusEl.textContent=`${job.percent||0}%  ${job.message||'处理中'}`;if(job.status==='done'){lastData=job.result;setDownloads(true);setProgress(100);render(job.result);statusEl.textContent='客户尽调分析完成。';break}if(job.status==='error')throw new Error(job.error||job.message||'分析失败');await new Promise(r=>setTimeout(r,1000))}}catch(err){statusEl.textContent=err.message;debug.textContent=err.stack||String(err)}finally{submitBtn.disabled=false}});
+function render(data){const m=data.metrics||{},u=data.underwriting||{};document.getElementById('mRisk').textContent=u.decision||data.risk||'-';document.getElementById('mLoan').textContent=money(m.loan_balance);document.getElementById('mIncome').textContent=money(m.valid_income);document.getElementById('mAvg').textContent=money(m.avg_income);result.innerHTML=data.report_html;debug.textContent=`征信文件：${m.credit_count||0}\n流水文件：${m.flow_file_count||0}\n财务文件：${m.financial_file_count||0}\n唯一流水：${m.transaction_count||0} 笔\n跨文件重复：${m.duplicate_count||0} 笔\n预审建议：${u.decision||'-'}\n处理异常：${(data.errors||[]).length} 个`}
 async function download(format){if(!currentJobId||!lastData)return;statusEl.textContent='正在生成下载文件...';const res=await fetch('/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({job_id:currentJobId,format})});if(!res.ok){const e=await res.json();statusEl.textContent=e.error||'下载失败';return}const blob=await res.blob();const match=/filename\*=UTF-8''([^;]+)/i.exec(res.headers.get('Content-Disposition')||'');const name=match?decodeURIComponent(match[1]):`综合分析报告.${format}`;const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);statusEl.textContent=`已生成：${name}`}
 document.getElementById('pdfBtn').onclick=()=>download('pdf');document.getElementById('wordBtn').onclick=()=>download('word');document.getElementById('excelBtn').onclick=()=>download('excel');document.getElementById('printBtn').onclick=()=>window.print();document.getElementById('resetBtn').onclick=()=>{document.getElementById('form').reset();currentJobId=null;lastData=null;setDownloads(false);setProgress(0);updateFiles();statusEl.textContent='请选择客户文件夹。';result.innerHTML='<div class="empty">选择客户文件夹后，这里会显示征信、流水与综合风险提示。</div>';debug.textContent='等待分析。'};setDownloads(false);
 </script></body></html>"""
@@ -675,8 +1050,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("文件夹中没有可读取的文件。")
             folder_name = normalize_text(form.getfirst("folder_name", "")) or "客户文件夹"
             passwords = flow.parse_passwords(form.getfirst("passwords", ""))
+            try:
+                underwriting_profile = json.loads(form.getfirst("underwriting_profile", "{}") or "{}")
+                if not isinstance(underwriting_profile, dict):
+                    underwriting_profile = {}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                underwriting_profile = {}
             set_job(job_id, status="queued", percent=0, message=f"已接收 {len(manifest)} 个文件")
-            thread = threading.Thread(target=run_comprehensive_job, args=(job_id, manifest, folder_name, passwords), daemon=True)
+            thread = threading.Thread(target=run_comprehensive_job, args=(job_id, manifest, folder_name, passwords, underwriting_profile), daemon=True)
             thread.start()
             self.send_json({"job_id": job_id, "status": "queued"})
         except Exception as exc:
