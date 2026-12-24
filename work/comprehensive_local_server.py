@@ -5,6 +5,7 @@ import html
 import json
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import traceback
@@ -15,7 +16,10 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path, PurePosixPath
+from http.cookiejar import CookieJar
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlparse
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +42,10 @@ OTHER_NAME_RE = re.compile(r"模板|资产负债|利润表|损益表|财务报�
 FINANCIAL_NAME_RE = re.compile(r"资产负债|利润表|损益表|现金流量表|财务报表|科目余额|纳税申报|财务数据")
 CREDIT_CONTENT_RE = re.compile(r"征信中心|个人信用报告|企业信用报告|信用报告（本?版）?|信用信息报告")
 FLOW_CONTENT_RE = re.compile(r"交易明细|账户明细|交易流水|历史明细|交易查询|对账单|借方|贷方|收支明细|交易日期")
+QCC_MCP_URL = "https://agent.qcc.com/mcp/company/stream"
+QCC_KEYCHAIN_SERVICE = "HaerveuAnalysis.QCCAgentAPIKey"
+QCC_MCP_LABEL = "企查查智能体企业数据（本机 SVIP/MCP 授权）"
+QCC_MCP_PROTOCOL = "2025-03-26"
 
 
 def set_job(job_id: str, **updates) -> None:
@@ -74,12 +82,40 @@ def number(value, default: float = 0.0) -> float:
         return default
 
 
+def normalize_enterprise_data(value) -> dict:
+    """Normalize company facts returned by an approved enterprise-data provider.
+
+    Keep credentials and raw provider payloads out of the analysis result so a
+    local report can be safely exported or committed without exposing keys.
+    """
+    raw = value if isinstance(value, dict) else {}
+    source = normalize_text(raw.get("source"))
+    status = normalize_text(raw.get("operating_status") or raw.get("status"))
+    return {
+        "source": source,
+        "queried_at": normalize_text(raw.get("queried_at")),
+        "company_name": normalize_text(raw.get("company_name")),
+        "legal_representative": normalize_text(raw.get("legal_representative")),
+        "credit_code": normalize_text(raw.get("credit_code")),
+        "registration_number": normalize_text(raw.get("registration_number")),
+        "operating_status": status,
+        "registered_capital": normalize_text(raw.get("registered_capital")),
+        "established_date": normalize_text(raw.get("established_date")),
+        "business_term": normalize_text(raw.get("business_term")),
+        "company_type": normalize_text(raw.get("company_type")),
+        "industry": normalize_text(raw.get("industry")),
+        "registered_address": normalize_text(raw.get("registered_address")),
+        "business_scope": normalize_text(raw.get("business_scope")),
+    }
+
+
 def normalize_underwriting_profile(value) -> dict:
     """Keep user-entered underwriting context explicit and safe for use in a local report."""
     raw = value if isinstance(value, dict) else {}
     borrower_type = normalize_text(raw.get("borrower_type"))
     if borrower_type not in {"enterprise", "personal"}:
         borrower_type = "enterprise"
+    enterprise_data = normalize_enterprise_data(raw.get("enterprise_data"))
     return {
         "borrower_type": borrower_type,
         "subject_name": normalize_text(raw.get("subject_name")),
@@ -89,7 +125,190 @@ def normalize_underwriting_profile(value) -> dict:
         "target_loan_amount": max(0.0, number(raw.get("target_loan_amount"))),
         "target_loan_term": max(0, min(360, int(number(raw.get("target_loan_term"), 12) or 0))),
         "existing_monthly_payment": max(0.0, number(raw.get("existing_monthly_payment"))),
+        "enterprise_data": enterprise_data,
     }
+
+
+def _qcc_value(raw: dict, *keys) -> str:
+    for key in keys:
+        value = raw.get(key)
+        if value not in (None, "", [], {}):
+            if isinstance(value, (list, tuple)):
+                return "、".join(normalize_text(item) for item in value if normalize_text(item))
+            return normalize_text(value)
+    return ""
+
+
+def qcc_mcp_api_key() -> str:
+    """Load only the local QCC MCP credential from macOS Keychain.
+
+    The key is deliberately neither held in source code nor returned to the
+    web page, uploaded files, local reports, exports, or GitHub.
+    """
+    try:
+        completed = subprocess.run(
+            ["security", "find-generic-password", "-s", QCC_KEYCHAIN_SERVICE, "-w"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("未检测到本机企查查授权。请在本机完成企查查 MCP 授权后重试。") from exc
+    key = normalize_text(completed.stdout)
+    key = re.sub(r"^Bearer\s+", "", key, flags=re.I)
+    if not key:
+        raise RuntimeError("未检测到本机企查查授权。请重新完成企查查 MCP 授权后重试。")
+    return key
+
+
+def parse_sse_payload(raw: str) -> list[dict]:
+    """Extract JSON-RPC packets from a Streamable HTTP / SSE MCP response."""
+    packets: list[dict] = []
+    data_lines: list[str] = []
+    for line in raw.replace("\r\n", "\n").split("\n") + [""]:
+        if line.startswith("data:"):
+            data_lines.append(line[5:].strip())
+            continue
+        if line.strip():
+            continue
+        if not data_lines:
+            continue
+        payload = "\n".join(data_lines)
+        data_lines = []
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            packets.append(parsed)
+    return packets
+
+
+def qcc_mcp_post(opener, api_key: str, payload: dict) -> dict:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = Request(
+        QCC_MCP_URL,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        },
+    )
+    try:
+        with opener.open(request, timeout=30) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+    except HTTPError as exc:
+        if exc.code in {401, 403}:
+            raise RuntimeError("企查查授权已失效或没有企业数据权限，请重新完成本机 MCP 授权。") from exc
+        raise RuntimeError(f"企查查企业数据服务暂时不可用（HTTP {exc.code}）。") from exc
+    except URLError as exc:
+        raise RuntimeError("暂时无法连接企查查企业数据服务，请检查网络后重试。") from exc
+    except OSError as exc:
+        raise RuntimeError("企查查企业数据服务响应读取失败，请稍后重试。") from exc
+    packets = parse_sse_payload(raw)
+    if not packets:
+        return {}
+    packet = next((item for item in packets if item.get("id") == payload.get("id")), packets[-1])
+    if packet.get("error"):
+        message = normalize_text((packet.get("error") or {}).get("message"))
+        raise RuntimeError(f"企查查企业数据服务返回异常{f'：{message}' if message else ''}。")
+    return packet
+
+
+def qcc_mcp_status() -> dict:
+    """Report local authorization presence without exposing credential material."""
+    try:
+        qcc_mcp_api_key()
+    except RuntimeError as exc:
+        return {"authorized": False, "message": str(exc), "provider": QCC_MCP_LABEL}
+    return {
+        "authorized": True,
+        "message": "已授权：将使用本机企查查 SVIP/MCP 企业数据权益读取工商信息。",
+        "provider": QCC_MCP_LABEL,
+    }
+
+
+def _qcc_json_text(value) -> dict:
+    text = normalize_text(value)
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I)
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("企查查企业数据返回格式无法识别，本次未导入。") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError("企查查企业数据未返回企业资料，本次未导入。")
+    return parsed
+
+
+def fetch_qcc_basic_company(company_name: str) -> dict:
+    """Read enterprise registration data through the user-authorized QCC MCP.
+
+    Every invocation builds its own MCP session.  This does not use, import, or
+    copy any browser login cookies; it uses only the existing Keychain-backed
+    MCP credential that the user has separately authorized on this Mac.
+    """
+    company_name = normalize_text(company_name)
+    if not company_name:
+        raise ValueError("请先填写企业名称。")
+    api_key = qcc_mcp_api_key()
+    opener = build_opener(HTTPCookieProcessor(CookieJar()))
+    qcc_mcp_post(
+        opener,
+        api_key,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": QCC_MCP_PROTOCOL,
+                "capabilities": {},
+                "clientInfo": {"name": "credit-flow-local-platform", "version": "1.0"},
+            },
+        },
+    )
+    qcc_mcp_post(opener, api_key, {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+    response = qcc_mcp_post(
+        opener,
+        api_key,
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "get_company_registration_info", "arguments": {"searchKey": company_name}},
+        },
+    )
+    content = ((response.get("result") or {}).get("content") or []) if isinstance(response, dict) else []
+    text_item = next((item.get("text") for item in content if isinstance(item, dict) and item.get("type") == "text"), "")
+    result = _qcc_json_text(text_item)
+    industry = result.get("国标行业")
+    if isinstance(industry, dict):
+        industry = " / ".join(
+            normalize_text(industry.get(key)) for key in ("门类", "大类", "中类", "小类") if normalize_text(industry.get(key))
+        )
+
+    data = {
+        "source": QCC_MCP_LABEL,
+        "queried_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "company_name": _qcc_value(result, "企业名称"),
+        "legal_representative": _qcc_value(result, "法定代表人"),
+        "credit_code": _qcc_value(result, "统一社会信用代码", "纳税人识别号"),
+        "registration_number": _qcc_value(result, "工商注册号"),
+        "operating_status": _qcc_value(result, "登记状态"),
+        "registered_capital": _qcc_value(result, "注册资本"),
+        "established_date": _qcc_value(result, "成立日期"),
+        "business_term": _qcc_value(result, "营业期限"),
+        "company_type": _qcc_value(result, "企业类型"),
+        "industry": normalize_text(industry),
+        "registered_address": _qcc_value(result, "注册地址"),
+        "business_scope": _qcc_value(result, "经营范围"),
+    }
+    normalized = normalize_enterprise_data(data)
+    if not normalized["company_name"]:
+        raise RuntimeError("企查查返回结果缺少企业名称，本次未导入。")
+    return normalized
 
 
 def quick_classify_pdf_content(path: Path) -> str:
@@ -439,6 +658,7 @@ def build_comprehensive_result(
     financial_result: dict | None = None,
 ) -> dict:
     profile = normalize_underwriting_profile(profile)
+    enterprise_data = profile.get("enterprise_data") or normalize_enterprise_data({})
     credit_summaries = [credit.result_summary(item) for item in credit_results]
     transactions = list(flow_response.get("transactions") or [])
     monthly = flow_monthly(transactions)
@@ -508,6 +728,9 @@ def build_comprehensive_result(
             warnings.append(f"{low_quality_count} 份流水识别质量偏低，已在报告中列出人工复核建议。")
     if not warnings:
         warnings.append("未触发高风险规则，仍应结合原始征信、流水用途及客户经营情况人工复核。")
+    enterprise_status = enterprise_data.get("operating_status") or ""
+    if enterprise_status and re.search(r"注销|吊销|撤销|清算|迁出", enterprise_status):
+        warnings.insert(0, f"企查查工商状态识别为“{enterprise_status}”，应暂停授信判断并先核验主体存续情况。")
 
     classification_rows = [
         [item.get("relative_path") or item.get("name"), item.get("category_label"), item.get("reason"), item.get("status")]
@@ -571,6 +794,20 @@ def build_comprehensive_result(
         ["拟申请期限（月）", profile["target_loan_term"] or "未填写"],
         ["已知月度还款", profile["existing_monthly_payment"] or "未填写"],
     ]
+    enterprise_rows = [
+        ["数据来源", enterprise_data["source"] or "未读取企查查 SVIP 企业数据"],
+        ["查询时间", enterprise_data["queried_at"] or "—"],
+        ["企业名称", enterprise_data["company_name"] or profile["subject_name"] or "未填写"],
+        ["法定代表人", enterprise_data["legal_representative"] or "未识别"],
+        ["统一社会信用代码", enterprise_data["credit_code"] or "未识别"],
+        ["登记状态", enterprise_data["operating_status"] or "未识别"],
+        ["注册资本", enterprise_data["registered_capital"] or "未识别"],
+        ["成立日期", enterprise_data["established_date"] or "未识别"],
+        ["企业类型", enterprise_data["company_type"] or "未识别"],
+        ["所属行业", enterprise_data["industry"] or profile["industry"] or "未识别"],
+        ["注册地址", enterprise_data["registered_address"] or "未识别"],
+        ["经营范围", enterprise_data["business_scope"] or profile["business_scope"] or "未识别"],
+    ]
     underwriting_rows = [
         ["预审建议", underwriting["decision"]],
         ["有效经营月份", underwriting["active_months"]],
@@ -607,6 +844,7 @@ def build_comprehensive_result(
 
     blocks = [
         table_block("客户尽调设定", ["项目", "内容"], profile_rows),
+        table_block("企查查企业工商信息", ["项目", "内容"], enterprise_rows),
         table_block("综合结论", ["项目", "数值"], [
             ["客户文件夹", folder_name or "未命名文件夹"],
             ["综合判断", risk],
@@ -695,27 +933,30 @@ def build_comprehensive_result(
       <div class="report-title"><div><h2>{td(folder_name or '客户')}综合分析报告</h2><p>生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}；综合判断：<strong>{td(risk)}</strong></p></div><span class="pill">{td(risk)}</span></div>
       <h3>一、客户尽调设定</h3>
       <table><tbody>{''.join(f'<tr><th>{td(row[0])}</th><td>{td(row[1])}</td></tr>' for row in profile_rows)}</tbody></table>
-      <h3>二、综合指标</h3>
+      <h3>二、企查查企业工商信息</h3>
+      <table><tbody>{''.join(f'<tr><th>{td(row[0])}</th><td>{td(row[1])}</td></tr>' for row in enterprise_rows)}</tbody></table>
+      <p class="note">企查查工商信息仅作客户身份及经营背景核验，须以营业执照、最新登记信息及原始资料为准。</p>
+      <h3>三、综合指标</h3>
       <table><thead><tr><th>贷款余额</th><th>信用卡已用</th><th>担保/表外余额</th><th>有效收入流水</th><th>月均有效收入</th><th>流水月份</th></tr></thead><tbody><tr><td>{money(loan_balance)}</td><td>{money(card_used)}</td><td>{money(guarantee_balance)}</td><td>{money(valid_income)}</td><td>{money(avg_income)}</td><td>{month_count}</td></tr></tbody></table>
-      <h3>三、授信尽调意见：{td(underwriting['decision'])}</h3>
+      <h3>四、授信尽调意见：{td(underwriting['decision'])}</h3>
       <table><thead><tr><th>有效经营月份</th><th>月均收入</th><th>月均净流入</th><th>已识别债务</th><th>拟融资简化月本金</th><th>保守覆盖</th></tr></thead><tbody><tr><td>{underwriting['active_months']}</td><td>{money(underwriting['avg_income'])}</td><td>{money(underwriting['avg_net'])}</td><td>{money(underwriting['identified_debt'])}</td><td>{money(underwriting['simplified_monthly_principal']) if underwriting['simplified_monthly_principal'] is not None else '未测算'}</td><td>{f"{underwriting['coverage']:.2f} 倍" if underwriting['coverage'] is not None else '未测算'}</td></tr></tbody></table>
       <ul>{assessment_html}</ul>
-      <h3>四、资料缺口与补充建议</h3><ul>{material_html}</ul>
-      <h3>五、财务报表与流水交叉参考</h3>
+      <h3>五、资料缺口与补充建议</h3><ul>{material_html}</ul>
+      <h3>六、财务报表与流水交叉参考</h3>
       <table><tbody>{''.join(f'<tr><th>{td(row[0])}</th><td>{td(row[1]) if not isinstance(row[1], (int, float, Decimal)) else money(row[1])}</td></tr>' for row in financial_rows)}</tbody></table>
-      <h3>六、识别质量与人工复核</h3><div class="table-wrap"><table><thead><tr><th>文件</th><th>类型</th><th>质量</th><th>完整度评分</th><th>建议复核</th><th>复核依据</th></tr></thead><tbody>{quality_html}</tbody></table></div>
-      <h3>七、风险提示与复核建议</h3><ul>{warning_html}</ul>
-      <h3>八、资料分类模板</h3>
+      <h3>七、识别质量与人工复核</h3><div class="table-wrap"><table><thead><tr><th>文件</th><th>类型</th><th>质量</th><th>完整度评分</th><th>建议复核</th><th>复核依据</th></tr></thead><tbody>{quality_html}</tbody></table></div>
+      <h3>八、风险提示与复核建议</h3><ul>{warning_html}</ul>
+      <h3>九、资料分类模板</h3>
       <div class="class-grid">
         <section class="class-card"><h4>征信资料模板</h4><p class="note">用于查看个人/企业征信文件是否识别成功，以及报告主体、日期和风险等级。</p><div class="table-wrap"><table><thead><tr><th>文件</th><th>客户/企业</th><th>类型</th><th>报告日期</th><th>风险</th><th>状态</th></tr></thead><tbody>{credit_template_html}</tbody></table></div></section>
         <section class="class-card"><h4>流水资料模板</h4><p class="note">用于查看银行流水、微信/支付宝明细、Excel 流水等是否进入流水统计。</p><div class="table-wrap"><table><thead><tr><th>文件</th><th>识别账户</th><th>读取方式</th><th>识别笔数</th><th>去重后笔数</th><th>状态</th></tr></thead><tbody>{flow_template_html}</tbody></table></div></section>
       </div>
       <section class="class-card"><h4>财务资料模板</h4><p class="note">财务报表会用于经营指标分析，并与流水回款进行口径交叉参考。</p><div class="table-wrap"><table><thead><tr><th>文件</th><th>状态</th><th>说明</th></tr></thead><tbody>{financial_template_html}</tbody></table></div></section>
       <details class="other-files"><summary>其他/跳过文件</summary><table><thead><tr><th>文件</th><th>判断依据</th><th>状态</th></tr></thead><tbody>{other_template_html}</tbody></table></details>
-      <h3>九、文件自动分类明细</h3><table><thead><tr><th>文件</th><th>分类</th><th>判断依据</th><th>状态</th></tr></thead><tbody>{file_html}</tbody></table>
-      <h3>十、征信汇总</h3><table><thead><tr><th>客户/企业</th><th>类型</th><th>报告日期</th><th>风险</th><th>未结清笔数</th><th>个人贷款</th><th>信用卡已用</th><th>企业借贷</th><th>担保/表外</th><th>逾期总额</th></tr></thead><tbody>{credit_html}</tbody></table>
-      <h3>十一、流水账户汇总</h3><table><thead><tr><th>账户</th><th>文件数</th><th>月份数</th><th>有效笔数</th><th>有效收入</th><th>有效支出</th></tr></thead><tbody>{account_html}</tbody></table>
-      <h3>十二、流水月度汇总</h3><table><thead><tr><th>月份</th><th>有效笔数</th><th>有效收入</th><th>有效支出</th><th>净流水</th></tr></thead><tbody>{month_html}</tbody></table>
+      <h3>十、文件自动分类明细</h3><table><thead><tr><th>文件</th><th>分类</th><th>判断依据</th><th>状态</th></tr></thead><tbody>{file_html}</tbody></table>
+      <h3>十一、征信汇总</h3><table><thead><tr><th>客户/企业</th><th>类型</th><th>报告日期</th><th>风险</th><th>未结清笔数</th><th>个人贷款</th><th>信用卡已用</th><th>企业借贷</th><th>担保/表外</th><th>逾期总额</th></tr></thead><tbody>{credit_html}</tbody></table>
+      <h3>十二、流水账户汇总</h3><table><thead><tr><th>账户</th><th>文件数</th><th>月份数</th><th>有效笔数</th><th>有效收入</th><th>有效支出</th></tr></thead><tbody>{account_html}</tbody></table>
+      <h3>十三、流水月度汇总</h3><table><thead><tr><th>月份</th><th>有效笔数</th><th>有效收入</th><th>有效支出</th><th>净流水</th></tr></thead><tbody>{month_html}</tbody></table>
       <p class="note">本报告由本机自动识别生成。识别质量评分只反映已提取字段完整度，不能替代原件核验；综合意见及压力测算不等同于银行最终审批结论。</p>
       {detail_html}
     </article>
@@ -957,21 +1198,47 @@ INDEX = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta 
 <title>征信与流水综合分析</title><style>
 :root{--ink:#edf7ff;--muted:#a9bad2;--line:rgba(255,255,255,.16);--panel:rgba(255,255,255,.10);--nav:transparent;--blue:#70e7ff;--green:#58efb3;--red:#ff6b8a;--shadow:0 24px 70px rgba(0,0,0,.20)}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at 18% 10%,rgba(112,231,255,.34),transparent 30%),radial-gradient(circle at 82% 16%,rgba(189,124,255,.30),transparent 32%),linear-gradient(135deg,#0b1328,#15244a 58%,#080d1c);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;line-height:1.5}body:before{content:"";position:fixed;inset:0;pointer-events:none;background:linear-gradient(rgba(255,255,255,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.028) 1px,transparent 1px);background-size:42px 42px;mask-image:radial-gradient(circle at 50% 20%,#000,transparent 75%)}.shell{position:relative;display:grid;grid-template-columns:360px minmax(0,1fr);min-height:100vh}.side{background:linear-gradient(180deg,rgba(255,255,255,.13),rgba(255,255,255,.055));border-right:1px solid rgba(255,255,255,.18);box-shadow:24px 0 70px rgba(0,0,0,.18);backdrop-filter:blur(22px);color:#fff;padding:22px}.main{padding:22px;min-width:0;background:transparent}.brand h1{font-size:22px;margin:0 0 6px;letter-spacing:.03em}.brand p{font-size:13px;color:#bcd0e8;margin:0 0 16px}.box{border:1px solid rgba(255,255,255,.18);background:linear-gradient(145deg,rgba(255,255,255,.12),rgba(255,255,255,.055));border-radius:20px;padding:14px;margin-bottom:14px;box-shadow:0 24px 70px rgba(0,0,0,.20);backdrop-filter:blur(20px)}.template-mini h3{font-size:15px;margin:0 0 10px}.template-mini ul{margin:8px 0 0 18px;padding:0;color:#dce6f1;font-size:13px}.template-mini li{margin:5px 0}.drop{border:1px dashed rgba(112,231,255,.36);border-radius:18px;padding:18px;text-align:center;color:#dce6f1;background:rgba(255,255,255,.055)}.drop strong{display:block;color:#fff}.native-file,textarea,input,select{width:100%;margin-top:10px}textarea,input,select{border:1px solid rgba(255,255,255,.18);background:rgba(8,15,34,.46);color:#edf7ff;border-radius:14px;padding:9px}textarea{min-height:72px}select option{background:#101a34}.underwriting{margin-top:12px;padding:11px;border:1px solid rgba(112,231,255,.22);background:rgba(112,231,255,.05);border-radius:14px}.underwriting summary{cursor:pointer;font-weight:700;color:#dff9ff}.underwriting label{display:block;margin-top:9px;color:#cfe2f3;font-size:12px}.file-name,.status{font-size:13px;color:#dce6f1;margin-top:10px;white-space:pre-wrap;word-break:break-all}.btn-row{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}button{border:1px solid rgba(255,255,255,.14);border-radius:13px;padding:10px 14px;cursor:pointer;background:rgba(255,255,255,.13);color:#edf7ff}button.primary{background:linear-gradient(135deg,#70e7ff,#7a8cff);color:#06111f;box-shadow:0 12px 30px rgba(112,231,255,.25);font-weight:700}button.ghost{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.20);color:#dcecff}button:disabled{opacity:.55}.progress{height:10px;background:rgba(255,255,255,.13);border-radius:999px;overflow:hidden;margin-top:10px}.progress span{display:block;height:100%;width:0;background:linear-gradient(90deg,#70e7ff,#bd7cff)}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}.metric,.panel,.class-card,.other-files{background:linear-gradient(145deg,rgba(255,255,255,.12),rgba(255,255,255,.055));border:1px solid rgba(255,255,255,.18);border-radius:20px;box-shadow:0 24px 70px rgba(0,0,0,.20);backdrop-filter:blur(20px)}.metric{padding:14px}.metric span{display:block;color:#a9bad2;font-size:13px}.metric strong{display:block;font-size:24px;margin-top:8px;color:#f1fbff;text-shadow:0 0 22px rgba(112,231,255,.25)}.metric small{color:#a9bad2}.panel{padding:16px;margin-bottom:16px;overflow:hidden}.toolbar{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:12px}.toolbar h2{font-size:18px;margin:0;color:#f3f9ff}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{background:rgba(255,255,255,.10);color:#cff6ff;border:1px solid rgba(112,231,255,.18)}.empty{color:#a9bad2;background:rgba(255,255,255,.055);border:1px dashed rgba(255,255,255,.16);padding:28px;text-align:center;border-radius:18px}table{border-collapse:collapse;width:100%;min-width:820px;margin:10px 0 18px;color:#eaf4ff}th,td{border:1px solid rgba(255,255,255,.13);padding:8px;text-align:left;font-size:14px;vertical-align:top}th{background:rgba(255,255,255,.10);color:#cde1f6}.table-wrap{overflow:auto}.report-body h2{font-size:22px;margin:0;color:#f3f9ff}.report-body h3{font-size:16px;margin:22px 0 8px;color:#f3f9ff}.report-body h4{font-size:15px;margin:0 0 4px;color:#f3f9ff}.report-title{display:flex;justify-content:space-between;gap:12px}.pill{display:inline-flex;height:fit-content;border-radius:999px;padding:4px 10px;background:rgba(112,231,255,.12);color:#bdf6ff;border:1px solid rgba(112,231,255,.22)}.note{font-size:13px;color:#a9bad2}.class-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:10px 0 12px}.class-card{padding:12px;overflow:hidden}.class-card table{min-width:680px;margin-bottom:4px}.other-files{border-style:dashed;padding:10px 12px;margin-bottom:14px}.other-files summary{cursor:pointer;color:#d9efff;font-weight:600}.credit-detail{border-top:2px solid rgba(255,255,255,.16);margin-top:28px;padding-top:16px}.credit-detail .report-title{display:none}.debug{white-space:pre-wrap;font-size:12px;color:#a9bad2;max-height:140px;overflow:auto}@media(max-width:980px){.shell{grid-template-columns:1fr}.metrics{grid-template-columns:1fr 1fr}.class-grid{grid-template-columns:1fr}}@media(max-width:620px){.metrics{grid-template-columns:1fr}.main,.side{padding:14px}}@media print{body{background:#fff;color:#172033}.side,.actions,.debug{display:none}.shell{display:block}.main{padding:0}.panel,.metric,.class-card{box-shadow:none;background:#fff;color:#172033;border:0}table{color:#172033}th,td{border-color:#cfd7e3}th{background:#f3f6f9;color:#405065}}
 </style></head><body><div class="shell"><aside class="side"><div class="brand"><h1>客户综合分析</h1><p>选择一个同时包含征信和流水的客户文件夹，系统将在本机自动分类、分析并生成综合报告。</p></div>
-<section class="box"><form id="form"><div class="drop" id="drop"><strong>选择客户文件夹</strong><small>支持征信、流水及财务报表 PDF/Excel/图片</small></div><input id="folder" class="native-file" type="file" webkitdirectory directory multiple required><div id="fileName" class="file-name">尚未选择文件夹</div><label><small>文件密码（如有，每行一个）</small><textarea id="passwords" placeholder="可填写 PDF 或流水文件密码"></textarea></label><details class="underwriting" open><summary>尽调设定（建议填写，结果更贴近实际经营）</summary><label>主体类型<select id="borrowerType"><option value="enterprise">企业</option><option value="personal">个人经营</option></select></label><label>客户/企业名称<input id="subjectName" placeholder="如：XX科技有限公司 / 张三"></label><label>所属行业<input id="industry" placeholder="如：门窗制造、贸易、餐饮、工程"></label><label>营业执照经营范围<textarea id="businessScope" placeholder="粘贴经营范围，可用于行业判断"></textarea></label><label>实际经营描述<textarea id="businessDescription" placeholder="主营产品、上下游、结算方式、账期、淡旺季、资金用途等"></textarea></label><label>拟申请金额（元）<input id="targetLoanAmount" type="number" min="0" step="1000" placeholder="可不填"></label><label>拟申请期限（月）<input id="targetLoanTerm" type="number" min="1" max="360" value="12"></label><label>已知月度还款（元）<input id="existingMonthlyPayment" type="number" min="0" step="100" placeholder="不含本次拟融资，可不填"></label></details><div class="btn-row"><button id="submitBtn" class="primary">自动分类并综合分析</button><button id="resetBtn" class="ghost" type="button">清空</button></div></form><div class="progress"><span id="progressBar"></span></div><div id="status" class="status">请选择客户文件夹。</div></section><section class="box template-mini"><h3>分类查看模板</h3><ul><li><strong>征信资料：</strong>文件名含“征信、信用报告、人行报告”等，或 PDF 首页内容明确为征信，会进入征信汇总。</li><li><strong>流水资料：</strong>PDF/Excel/图片流水、交易明细、历史明细、微信/支付宝明细，会进入流水统计。</li><li><strong>财务资料：</strong>资产负债表、利润表、现金流量表、科目余额表等会进入财务分析，并与流水交叉参考。</li><li><strong>其他资料：</strong>营业执照、合同、申请表等默认跳过，不影响本次综合分析。</li></ul></section><p class="note" style="color:#c7d1df">识别质量低或经 OCR 读取的文件会列出抽查建议；综合意见只用于贷前筛查和人工复核，不代表银行最终审批。</p></aside>
+<section class="box"><form id="form">
+  <div class="drop" id="drop"><strong>选择客户文件夹</strong><small>支持征信、流水及财务报表 PDF/Excel/图片</small></div>
+  <input id="folder" class="native-file" type="file" webkitdirectory directory multiple required>
+  <div id="fileName" class="file-name">尚未选择文件夹</div>
+  <label><small>文件密码（如有，每行一个）</small><textarea id="passwords" placeholder="可填写 PDF 或流水文件密码"></textarea></label>
+  <details class="underwriting" open><summary>尽调设定（建议填写，结果更贴近实际经营）</summary>
+    <label>主体类型<select id="borrowerType"><option value="enterprise">企业</option><option value="personal">个人经营</option></select></label>
+    <label>客户/企业名称<input id="subjectName" placeholder="如：XX科技有限公司 / 张三"></label>
+    <label>所属行业<input id="industry" placeholder="如：门窗制造、贸易、餐饮、工程"></label>
+    <label>营业执照经营范围<textarea id="businessScope" placeholder="粘贴经营范围，可用于行业判断"></textarea></label>
+    <label>实际经营描述<textarea id="businessDescription" placeholder="主营产品、上下游、结算方式、账期、淡旺季、资金用途等"></textarea></label>
+    <label>拟申请金额（元）<input id="targetLoanAmount" type="number" min="0" step="1000" placeholder="可不填"></label>
+    <label>拟申请期限（月）<input id="targetLoanTerm" type="number" min="1" max="360" value="12"></label>
+    <label>已知月度还款（元）<input id="existingMonthlyPayment" type="number" min="0" step="100" placeholder="不含本次拟融资，可不填"></label>
+  </details>
+  <details class="underwriting" open><summary>企查查 SVIP 企业工商信息</summary>
+    <p class="note">已接入本机企查查 SVIP/MCP 企业数据授权。填写企业名称后点击读取，即可自动带入工商登记、法定代表人、统一社会信用代码、行业与经营范围；不会读取浏览器登录信息，也不会将密钥写入报告或 GitHub。</p>
+    <div class="btn-row"><button id="qccLookup" type="button">读取企业工商信息</button><button id="qccOpen" class="ghost" type="button">打开已登录企查查</button></div>
+    <div id="qccStatus" class="file-name">正在检查本机企查查授权…</div>
+  </details>
+  <div class="btn-row"><button id="submitBtn" class="primary">自动分类并综合分析</button><button id="resetBtn" class="ghost" type="button">清空</button></div>
+</form><div class="progress"><span id="progressBar"></span></div><div id="status" class="status">请选择客户文件夹。</div></section>
+<section class="box template-mini"><h3>分类查看模板</h3><ul><li><strong>征信资料：</strong>文件名含“征信、信用报告、人行报告”等，或 PDF 首页内容明确为征信，会进入征信汇总。</li><li><strong>流水资料：</strong>PDF/Excel/图片流水、交易明细、历史明细、微信/支付宝明细，会进入流水统计。</li><li><strong>财务资料：</strong>资产负债表、利润表、现金流量表、科目余额表等会进入财务分析，并与流水交叉参考。</li><li><strong>其他资料：</strong>营业执照、合同、申请表等默认跳过，不影响本次综合分析。</li></ul></section><p class="note" style="color:#c7d1df">识别质量低或经 OCR 读取的文件会列出抽查建议；综合意见只用于贷前筛查和人工复核，不代表银行最终审批。</p></aside>
 <main class="main"><section class="metrics"><div class="metric"><span>预审建议</span><strong id="mRisk">-</strong><small>需结合原件人工复核</small></div><div class="metric"><span>贷款余额</span><strong id="mLoan">-</strong><small>征信口径</small></div><div class="metric"><span>有效收入流水</span><strong id="mIncome">-</strong><small>自动剔除常见非经营项</small></div><div class="metric"><span>月均有效收入</span><strong id="mAvg">-</strong><small>按有效月份</small></div></section>
 <section class="panel"><div class="toolbar"><h2>综合报告</h2><div class="actions"><button id="pdfBtn" disabled>下载PDF</button><button id="wordBtn" disabled>下载Word</button><button id="excelBtn" disabled>下载Excel</button><button id="printBtn">打印</button></div></div><div id="result"><div class="empty">选择客户文件夹后，这里会显示征信、流水与综合风险提示。</div></div></section><section class="panel"><h2>处理诊断</h2><div id="debug" class="debug">等待分析。</div></section></main></div>
 <script>
-const folder=document.getElementById('folder'),fileName=document.getElementById('fileName'),statusEl=document.getElementById('status'),progressBar=document.getElementById('progressBar'),result=document.getElementById('result'),debug=document.getElementById('debug'),submitBtn=document.getElementById('submitBtn');let currentJobId=null,lastData=null;
+const folder=document.getElementById('folder'),fileName=document.getElementById('fileName'),statusEl=document.getElementById('status'),progressBar=document.getElementById('progressBar'),result=document.getElementById('result'),debug=document.getElementById('debug'),submitBtn=document.getElementById('submitBtn'),qccStatus=document.getElementById('qccStatus'),qccLookupBtn=document.getElementById('qccLookup');let currentJobId=null,lastData=null,enterpriseData=null;
 const money=v=>Number(v||0).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 function rootName(){const f=folder.files[0];return f&&f.webkitRelativePath?f.webkitRelativePath.split('/')[0]:'客户文件夹'}
 function updateFiles(){const files=[...folder.files];fileName.textContent=files.length?`${rootName()}：${files.length} 个文件`:'尚未选择文件夹'}
 function setProgress(v){progressBar.style.width=`${Math.max(0,Math.min(100,Number(v)||0))}%`}
 function setDownloads(on){['pdfBtn','wordBtn','excelBtn'].forEach(id=>document.getElementById(id).disabled=!on)}
 folder.addEventListener('change',updateFiles);
-document.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const files=[...folder.files];if(!files.length){statusEl.textContent='请先选择客户文件夹。';return}const fd=new FormData();for(const file of files)fd.append('file',file,file.webkitRelativePath||file.name);fd.append('folder_name',rootName());fd.append('passwords',document.getElementById('passwords').value||'');fd.append('underwriting_profile',JSON.stringify({borrower_type:document.getElementById('borrowerType').value,subject_name:document.getElementById('subjectName').value,industry:document.getElementById('industry').value,business_scope:document.getElementById('businessScope').value,business_description:document.getElementById('businessDescription').value,target_loan_amount:document.getElementById('targetLoanAmount').value,target_loan_term:document.getElementById('targetLoanTerm').value,existing_monthly_payment:document.getElementById('existingMonthlyPayment').value}));submitBtn.disabled=true;setDownloads(false);setProgress(0);result.innerHTML='<div class="empty">正在自动分类、校验识别质量并生成客户尽调报告，请稍候。</div>';try{const start=await fetch('/analyze/start',{method:'POST',body:fd});const started=await start.json();if(!start.ok)throw new Error(started.error||'提交失败');currentJobId=started.job_id;while(true){const res=await fetch(`/progress?job_id=${encodeURIComponent(currentJobId)}`);const job=await res.json();if(!res.ok)throw new Error(job.error||'读取进度失败');setProgress(job.percent||0);statusEl.textContent=`${job.percent||0}%  ${job.message||'处理中'}`;if(job.status==='done'){lastData=job.result;setDownloads(true);setProgress(100);render(job.result);statusEl.textContent='客户尽调分析完成。';break}if(job.status==='error')throw new Error(job.error||job.message||'分析失败');await new Promise(r=>setTimeout(r,1000))}}catch(err){statusEl.textContent=err.message;debug.textContent=err.stack||String(err)}finally{submitBtn.disabled=false}});
+function qccSummary(data){return `已读取：${data.company_name||'企业'}｜状态：${data.operating_status||'未识别'}｜法定代表人：${data.legal_representative||'未识别'}｜统一社会信用代码：${data.credit_code||'未识别'}｜使用本机 SVIP/MCP 授权，不会写入报告或同步密钥。`}
+async function loadQccStatus(){const panel=qccStatus.closest('details');if(panel){const note=panel.querySelector('.note');if(note)note.textContent='已接入本机企查查 SVIP/MCP 企业数据授权。填写企业名称后点击读取，即可自动带入工商登记、法定代表人、统一社会信用代码、行业与经营范围；不会读取浏览器登录信息，也不会将密钥写入报告或 GitHub。'}try{const res=await fetch('/qcc/status');const data=await res.json();if(!res.ok||!data.authorized)throw new Error(data.message||'未检测到本机企查查授权');qccStatus.textContent=data.message;qccLookupBtn.disabled=false}catch(err){qccStatus.textContent=err.message;qccLookupBtn.disabled=true}}
+async function lookupQcc(){const name=document.getElementById('subjectName').value.trim();if(!name){qccStatus.textContent='请先填写客户/企业名称。';return}qccLookupBtn.disabled=true;qccStatus.textContent='正在通过企查查企业数据服务读取工商信息…';try{const res=await fetch('/qcc/lookup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({company_name:name})});const data=await res.json();if(!res.ok)throw new Error(data.error||'企查查读取失败');enterpriseData=data.enterprise_data||null;if(!enterpriseData)throw new Error('企查查未返回可导入信息');document.getElementById('subjectName').value=enterpriseData.company_name||name;if(!document.getElementById('industry').value)document.getElementById('industry').value=enterpriseData.industry||'';if(!document.getElementById('businessScope').value)document.getElementById('businessScope').value=enterpriseData.business_scope||'';qccStatus.textContent=qccSummary(enterpriseData)}catch(err){enterpriseData=null;qccStatus.textContent=err.message}finally{qccLookupBtn.disabled=false}}
+qccLookupBtn.onclick=lookupQcc;document.getElementById('qccOpen').onclick=()=>{const name=document.getElementById('subjectName').value.trim();window.open(name?`https://www.qcc.com/web/search?key=${encodeURIComponent(name)}`:'https://www.qcc.com','_blank','noopener')};loadQccStatus();
+document.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const files=[...folder.files];if(!files.length){statusEl.textContent='请先选择客户文件夹。';return}const fd=new FormData();for(const file of files)fd.append('file',file,file.webkitRelativePath||file.name);fd.append('folder_name',rootName());fd.append('passwords',document.getElementById('passwords').value||'');fd.append('underwriting_profile',JSON.stringify({borrower_type:document.getElementById('borrowerType').value,subject_name:document.getElementById('subjectName').value,industry:document.getElementById('industry').value,business_scope:document.getElementById('businessScope').value,business_description:document.getElementById('businessDescription').value,target_loan_amount:document.getElementById('targetLoanAmount').value,target_loan_term:document.getElementById('targetLoanTerm').value,existing_monthly_payment:document.getElementById('existingMonthlyPayment').value,enterprise_data:enterpriseData}));submitBtn.disabled=true;setDownloads(false);setProgress(0);result.innerHTML='<div class="empty">正在自动分类、校验识别质量并生成客户尽调报告，请稍候。</div>';try{const start=await fetch('/analyze/start',{method:'POST',body:fd});const started=await start.json();if(!start.ok)throw new Error(started.error||'提交失败');currentJobId=started.job_id;while(true){const res=await fetch(`/progress?job_id=${encodeURIComponent(currentJobId)}`);const job=await res.json();if(!res.ok)throw new Error(job.error||'读取进度失败');setProgress(job.percent||0);statusEl.textContent=`${job.percent||0}%  ${job.message||'处理中'}`;if(job.status==='done'){lastData=job.result;setDownloads(true);setProgress(100);render(job.result);statusEl.textContent='客户尽调分析完成。';break}if(job.status==='error')throw new Error(job.error||job.message||'分析失败');await new Promise(r=>setTimeout(r,1000))}}catch(err){statusEl.textContent=err.message;debug.textContent=err.stack||String(err)}finally{submitBtn.disabled=false}});
 function render(data){const m=data.metrics||{},u=data.underwriting||{};document.getElementById('mRisk').textContent=u.decision||data.risk||'-';document.getElementById('mLoan').textContent=money(m.loan_balance);document.getElementById('mIncome').textContent=money(m.valid_income);document.getElementById('mAvg').textContent=money(m.avg_income);result.innerHTML=data.report_html;debug.textContent=`征信文件：${m.credit_count||0}\n流水文件：${m.flow_file_count||0}\n财务文件：${m.financial_file_count||0}\n唯一流水：${m.transaction_count||0} 笔\n跨文件重复：${m.duplicate_count||0} 笔\n预审建议：${u.decision||'-'}\n处理异常：${(data.errors||[]).length} 个`}
 async function download(format){if(!currentJobId||!lastData)return;statusEl.textContent='正在生成下载文件...';const res=await fetch('/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({job_id:currentJobId,format})});if(!res.ok){const e=await res.json();statusEl.textContent=e.error||'下载失败';return}const blob=await res.blob();const match=/filename\*=UTF-8''([^;]+)/i.exec(res.headers.get('Content-Disposition')||'');const name=match?decodeURIComponent(match[1]):`综合分析报告.${format}`;const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);statusEl.textContent=`已生成：${name}`}
-document.getElementById('pdfBtn').onclick=()=>download('pdf');document.getElementById('wordBtn').onclick=()=>download('word');document.getElementById('excelBtn').onclick=()=>download('excel');document.getElementById('printBtn').onclick=()=>window.print();document.getElementById('resetBtn').onclick=()=>{document.getElementById('form').reset();currentJobId=null;lastData=null;setDownloads(false);setProgress(0);updateFiles();statusEl.textContent='请选择客户文件夹。';result.innerHTML='<div class="empty">选择客户文件夹后，这里会显示征信、流水与综合风险提示。</div>';debug.textContent='等待分析。'};setDownloads(false);
+document.getElementById('pdfBtn').onclick=()=>download('pdf');document.getElementById('wordBtn').onclick=()=>download('word');document.getElementById('excelBtn').onclick=()=>download('excel');document.getElementById('printBtn').onclick=()=>window.print();document.getElementById('resetBtn').onclick=()=>{document.getElementById('form').reset();currentJobId=null;lastData=null;enterpriseData=null;qccStatus.textContent='未读取企业工商信息。';setDownloads(false);setProgress(0);updateFiles();statusEl.textContent='请选择客户文件夹。';result.innerHTML='<div class="empty">选择客户文件夹后，这里会显示征信、流水与综合风险提示。</div>';debug.textContent='等待分析。'};setDownloads(false);
 </script></body></html>"""
 
 
@@ -986,6 +1253,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/qcc/status":
+            self.send_json(qcc_mcp_status())
+            return
         if parsed.path == "/progress":
             job_id = (parse_qs(parsed.query).get("job_id") or [""])[0]
             job = get_job(job_id)
@@ -1002,6 +1272,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self) -> None:
+        if self.path == "/qcc/lookup":
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                if not isinstance(payload, dict):
+                    raise ValueError("企查查查询参数格式不正确。")
+                enterprise_data = fetch_qcc_basic_company(payload.get("company_name") or "")
+                self.send_json({"enterprise_data": enterprise_data})
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, 400)
+            return
         if self.path == "/export":
             try:
                 length = int(self.headers.get("Content-Length") or "0")
